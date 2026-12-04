@@ -1,0 +1,266 @@
+Ниже — подробное поэтапное описание всех изменений, выполненных при рефакторинге
+монолитного tcview.py (>4000 строк) в модульный пакет tc001/.
+
+Исходная точка (до рефакторинга)
+
+Весь код находился в одном файле tcview.py: константы, CLI-аргументы,
+JSON-профиль, работа с камерой V4L2 и USB-мостом P2Pro, алгоритмы обработки
+(NUC, Wavelet-FFT, MFSR, Винер, DDE/PHE/STAT), метрология и трекеры, экспорт
+снимков и видео, отрисовка панелей и ThermalMainWindow (~780 строк, включая
+~215-строчный keyPressEvent и прямое управление фильтрами и записью).
+
+Этап 0. Проектирование архитектуры
+
+Зафиксированы принципы разделения:
+
+1.  Слоистая структура без циклических зависимостей: core \rightarrow hardware /
+    processing / metrology / export \rightarrow rendering \rightarrow controller
+    \rightarrow ui \rightarrow app.
+2.  Изоляция PySide6 от алгоритмов: обработка, метрология, экспорт и контроллер
+    не зависят от виджетов Qt (numpy + cv2).
+3.  Безопасное именование модулей: исключены имена, перекрывающие стандартную
+    библиотеку Python (например, export/ вместо io/, config.py/state.py вместо
+    profile.py/types.py).
+4.  Обратная совместимость: запуск python tcview.py продолжает работать на всех
+    этапах.
+
+Шаг 1. Выделение базового слоя tc001/core/
+
+Созданные файлы:
+
+  - tc001/__init__.py — объявление пакета без тяжёлых побочных импортов.
+  - tc001/core/__init__.py — реэкспорт публичного API базового слоя.
+  - tc001/core/constants.py — перенесены аппаратные, алгоритмические и
+    UI-независимые константы: COLORMAPS, SENSOR_W/H, RAW_FRAME_H/BYTES,
+    MIN_SCALE/MAX_SCALE, FPS, KELVIN_OFFSET, TEMPORAL_PRESETS, ISOTHERM_MODES,
+    DDE_MODES, DECONV_LEVELS, NUC_CAPTURE_FRAMES, PROFILE_PATH, WINDOW_NAME,
+    KEYBINDINGS_LINES.
+  - tc001/core/units.py — перенесены чистые функции округления и форматирования:
+    round_math_01 (без -0.0, математическое округление ROUND_HALF_UP),
+    to_display_temp, unit_symbol, format_temp_01, format_delta_01,
+    nearest_temporal_preset, step_temporal_frames, step_deconv_level,
+    clamp_blur_level.
+  - tc001/core/geometry.py — перенесены геометрические преобразования:
+    normalize_rotation_deg, apply_orientation, transform_matrix_screen,
+    transform_point_screen, transform_rect_screen.
+  - tc001/core/config.py — перенесены CLI и работа с профилем:
+    get_default_outdir (локальный try/except-импорт QStandardPaths, чтобы модуль
+    не падал без Qt), DEFAULT_OUTDIR, DEFAULT_PROFILE, resolve_filesystem_path,
+    derive_nuc_path, resolve_video_device, _coerce_profile_value,
+    load_user_profile, save_user_profile, parse_args, merge_profile_and_args,
+    print_terminal_help.
+
+Изменения в tcview.py:
+
+  - Удалены перенесённые константы, функции и from decimal import Decimal,
+    ROUND_HALF_UP.
+  - Подключены импорты из tc001.core.*.
+  - Qt-зависимые определения (HAS_BGR888, WIDGET_MAX_SIZE, PHYSICAL_KEY_GROUPS)
+    временно оставлены в tcview.py до Шага 4.
+
+Шаг 2. Выделение hardware/, processing/, metrology/ и export/
+
+tc001/hardware/
+
+  - p2pro_bridge.py: вынесен TC001HardwareBridge (опциональное переключение
+    High/Low gain через P2Pro_cmd / pyusb).
+  - camera_worker.py: вынесен CameraWorker(QtCore.QThread) (V4L2 захват YUYV
+    256x384, нормализация формы кадра, потокобезопасная передача последнего
+    кадра, авто-переподключение).
+  - __init__.py: экспорт CameraWorker, TC001HardwareBridge.
+
+tc001/processing/ (полностью Qt-free)
+
+  - radiometry.py: raw_to_celsius, parse_raw_temp_frame,
+    apply_emissivity_correction.
+  - nuc_destripe.py: UserNucCalibrator (32-кадровый плоский референс, маска
+    битых пикселей bad_mask + medianBlur, .npz-персистентность), _haar_dwt2,
+    _haar_idwt2, apply_wavelet_fft_destripe (2D Haar Wavelet-FFT с клампингом
+    +/-max_delta_c).
+  - temporal.py: TemporalTempFilter (адаптивный к уровню шума временной
+    EMA-фильтр).
+  - super_res.py: SuperResAccumulator (2X MFSR на базе ECC-выравнивания и
+    Drizzle-накопления).
+  - enhancement.py: WienerDeconvCache (FFT-деконволюция с anti-ringing клампом),
+    apply_bilateral_3x3_temp, apply_contrast_gamma_f32, temp_to_norm_f32,
+    fast_guided_filter_self, plateau_histogram_equalize_f32,
+    AdaptiveStatToneMapper, apply_dde_and_tone_map.
+  - colormap.py: apply_palette, render_thermal_visual.
+  - __init__.py: единый экспорт подсистемы обработки.
+
+tc001/metrology/ (полностью Qt-free)
+
+  - trackers.py: ExtremumTracker (гистерезис порога и защита от перескоков
+    пика), ScaleBoundsController (обычный и ускоренный дебаунс границ шкалы,
+    LOCK и сдвиг/масштабирование границ).
+  - measurements.py: estimate_noise_sigma, compute_auto_threshold,
+    locate_frame_extrema, extract_metrics, compute_point_measurements,
+    sample_line_profile, compute_roi_measurements.
+  - __init__.py: экспорт трекеров и функций измерений.
+
+tc001/export/ (полностью Qt-free)
+
+  - snapshot.py: перенесена save_snapshot (.npy, _sr2x.npy, .csv, .json, .png,
+    _clean.png) и вынесена из ThermalMainWindow сборка метаданных в
+    build_snapshot_metadata.
+  - video_recorder.py: перенесена create_video_writer (подбор кодеков XVID
+    \rightarrow MJPG \rightarrow mp4v).
+  - __init__.py: экспорт утилит сохранения.
+
+Изменения в tcview.py:
+
+  - Удалены перенесённые классы/функции и ставшие ненужными импорты
+    (importlib.util, json, os, threading).
+  - ThermalMainWindow._build_snapshot_metadata делегирована в
+    build_snapshot_metadata.
+
+Шаг 3. Выделение слоя отрисовки tc001/rendering/
+
+Созданные файлы:
+
+  - tc001/rendering/overlays.py (Qt-free): apply_isotherm_overlay,
+    draw_line_profile_overlay, draw_outlined_text, draw_label_near_point.
+  - tc001/rendering/colorbar.py (Qt-free): ColorbarLutCache, константы
+    COLORBAR_*, render_colorbar_panel.
+  - tc001/rendering/status_bar.py (Qt-free): compute_status_bar_height,
+    STATUS_BAR_H, render_status_bar.
+  - tc001/rendering/hud.py: перенесены функции рендера Unicode-путей и боковой
+    панели (make_hud_path_font, qt_text_width, wrap_path_lines,
+    render_path_lines_bgr, compute_hud_layout, render_hud_panel), а также
+    вынесена из ThermalMainWindow логика формирования секций в функцию
+    build_hud_sections.
+  - tc001/rendering/__init__.py: экспорт компонентов отрисовки.
+
+Изменения в tcview.py:
+
+  - Удалена вся логика отрисовки оверлеев, цветовой шкалы, статус-бара и
+    HUD-панели, а также ставшие лишними импорты (KELVIN_OFFSET, to_display_temp,
+    apply_contrast_gamma_f32, apply_palette).
+  - ThermalMainWindow._build_hud_sections сведена к вызову
+    build_hud_sections(...).
+
+Шаг 4. Выделение Qt-интерфейса tc001/ui/ и точки входа tc001/app.py
+
+Созданные файлы:
+
+  - tc001/ui/theme.py: HAS_BGR888, WIDGET_MAX_SIZE, build_dark_palette.
+  - tc001/ui/keymap.py: PHYSICAL_KEY_GROUPS (QWERTY + кириллица RU/UA) и
+    match_qt_action.
+  - tc001/ui/canvas.py: виджет отображения DarkCanvasWidget (масштабирование
+    QPixmap, координаты мыши, перетаскивание ROI, колесо зума, клики по [COPY]).
+  - tc001/ui/main_window.py: класс ThermalMainWindow.
+  - tc001/ui/__init__.py: экспорт UI-компонентов.
+  - tc001/app.py: функция main(), собирающая конфигурацию, QApplication,
+    CameraWorker и ThermalMainWindow.
+
+Изменения в tcview.py:
+
+  - Файл сжат до тонкой обратной совместимой обёртки (~10 строк), вызывающей
+    tc001.app.main().
+
+Шаг 5. Декомпозиция состояния, контроллер, подготовка к гибкому UI, упаковка и тесты
+
+В план Шага 5 было заложено требование: возможность в будущем выносить редкие
+настройки в отдельное меню/диалог и менять UI без затрагивания логики программы.
+Шаг выполнен в два подэтапа.
+
+Шаг 5.1a — Модели состояния, чистый пайплайн и контроллер
+
+  - tc001/core/state.py (и обновление tc001/core/__init__.py):
+      - Введены типизированные @dataclass-модели с разбивкой по доменам (под
+        будущие разделы окна настроек): RadiometrySettings, DenoiseSettings,
+        EnhancementSettings, DisplaySettings, AnalysisSettings, UiLayoutSettings
+        и объединяющий ViewerSettings с методами clamp_all(),
+        from_profile_dict(), to_profile_dict(), copy(). Это убрало дублирование
+        валидации и округлений между инициализацией окна и сохранением профиля.
+      - В UiLayoutSettings добавлено поле hud_visible_keys:
+        Optional[FrozenSet[str]] для выборочного показа строк в левой панели.
+      - Введены структуры FrameMetrics, RuntimeStatus, ActionResult.
+  - tc001/export/video_recorder.py (и обновление tc001/export/__init__.py):
+      - Добавлен класс VideoRecorderController, забравший из ThermalMainWindow
+        всё состояние видеозаписи, паузы при паузе потока/отключении камеры,
+        подсчёт времени и дозапись кадров для удержания FPS.
+  - tc001/export/snapshot.py:
+      - build_snapshot_metadata переведена с 23 разрозненных аргументов на приём
+        ViewerSettings и FrameMetrics.
+  - tc001/processing/pipeline.py (и обновление tc001/processing/__init__.py):
+      - Создан полностью Qt-free класс ThermalPipeline и структура результата
+        ProcessedFrame.
+      - В него перенесены все фильтры/трекеры, буферы температурных матриц,
+        детекция FFC/stream-freeze (ingest_raw_yuyv_frame), пересчёт кадра на
+        паузе (recompute_cached), трансформация кэша при
+        поворотах/зеркалировании (transform_cached_orientation), сдвиг
+        калибровки (shift_calibration), расчёт метрик и визуальный рендер
+        (evaluate_and_render).
+  - tc001/controller.py:
+      - Создан UI-независимый ThermalController, управляющий ViewerSettings,
+        ThermalPipeline, TC001HardwareBridge, VideoRecorderController и
+        экспортом снимков.
+      - Реализованы оба вида интерфейса:
+        1.  Абсолютные сеттеры (для будущих Qt-виджетов меню настроек):
+            set_emissivity, set_t_refl, set_cal_offset, set_temp_frames,
+            set_destripe_enabled, set_bilateral_enabled, set_nuc_enabled,
+            start_nuc_capture, set_dde_mode, set_dde_strength,
+            set_deconv_strength, set_mfsr_enabled, set_isotherm,
+            set_visual_adjustments, reset_visual_adjustments,
+            set_markers_enabled, set_profile_enabled, set_scale_locked,
+            set_hud_visible_keys, set_full_view, take_snapshot, start_recording,
+            stop_recording и др.
+        2.  Относительные команды и диспетчер handle_action(...) для клавиатуры.
+      - Контроллер не зависит от QWidget и возвращает ActionResult (флаги
+        перерисовки, пересчёта, обновления ограничений окна, центрирования,
+        fullscreen, закрытия).
+
+Шаг 5.1b — Композитор, фильтруемый HUD и облегчение ThermalMainWindow
+
+  - tc001/rendering/overlays.py:
+      - Добавлена draw_measurement_overlays(...) — перенесён весь OpenCV-код
+        рисования перекрестия центра, маркеров MIN/MAX, рамки ROI, точки A,
+        курсора P с линией A—P, графика профиля и бейджей FFC/PAUSED.
+  - tc001/rendering/hud.py:
+      - build_hud_sections переведена с 39 аргументов на ViewerSettings и
+        RuntimeStatus.
+      - Каждой строке HUD присвоен стабильный строковый ключ; добавлены наборы
+        HUD_ALL_KEYS, HUD_ESSENTIAL_KEYS и параметр visible_keys для фильтрации
+        строк и скрытия пустых секций без правки вёрстки.
+  - tc001/rendering/compositor.py (и обновление tc001/rendering/__init__.py):
+      - Выделена функция compose_display_frame(...) и структура SceneComposition
+        (сборка HUD + heatmap + colorbar + status_bar, сохранение clean_img,
+        расчёт hud_w и heatmap_rect_xywh).
+      - По результатам смоук-теста в compose_display_frame добавлено
+        выравнивание высоты панелей паддингом перед np.hstack, чтобы композитор
+        корректно работал даже при прямых вызовах с out_h < hud_layout["min_h"].
+  - tc001/ui/main_window.py:
+      - ThermalMainWindow сокращён с ~770 до ~420 строк и теперь отвечает только
+        за Qt-геометрию окна, масштабирование/центрирование, таймеры, звук
+        тревоги, события мыши и маршрутизацию клавиш в
+        ThermalController.handle_action(...) + применение ActionResult.
+  - tc001/app.py:
+      - Обновлён для инициализации ViewerSettings.from_profile_dict(cfg) и
+        ThermalController(...) перед созданием ThermalMainWindow.
+
+Шаг 5.2 — Упаковка и автотесты
+
+  - tc001/__main__.py — добавлен запуск модуля через python -m tc001.
+  - pyproject.toml — описаны зависимости, точка входа tcview = "tc001.app:main"
+    и настройки pytest.
+  - tests/ — создан набор тестов без зависимости от камеры и графического
+    сервера:
+      - tests/test_core.py — округление, форматирование, согласованность
+        поворотов/зеркалирования матриц и координат, устойчивость загрузки
+        JSON-профиля и клампинг ViewerSettings.
+      - tests/test_processing.py — декодирование 16-бит температур, поправка
+        излучательной способности, 32-кадровый NUC + ремонт битых пикселей,
+        Wavelet-FFT дестрипинг, временной фильтр, Винер,
+        AdaptiveStatToneMapper, 2X MFSR.
+      - tests/test_metrology.py — гистерезис и защита от скачков в
+        ExtremumTracker, дебаунс и блокировка шкалы в ScaleBoundsController,
+        профилирование линии A->P и расчёт ROI.
+      - tests/test_controller_and_export.py — проверка эквивалентности между
+        командами горячих клавиш и абсолютными сеттерами ThermalController,
+        детекция FFC-заморозки и полный экспорт снимка (.png, _clean.png, .npy,
+        _sr2x.npy, .csv, .json).
+      - tests/test_keymap_and_hud.py — тестирование QWERTY/кириллической
+        раскладки в match_qt_action и уменьшения высоты HUD при фильтрации через
+        HUD_ESSENTIAL_KEYS под QT_QPA_PLATFORM=offscreen.
+
