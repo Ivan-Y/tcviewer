@@ -553,7 +553,7 @@ class CameraWorker(QtCore.QThread):
             return None
         if frame.dtype != np.uint8:
             frame = frame.view(np.uint8)
-        return np.ascontiguousarray(frame).reshape((RAW_FRAME_H, SENSOR_W, 2)).copy()
+        return np.array(frame, copy=True, order="C").reshape((RAW_FRAME_H, SENSOR_W, 2))
 
     def run(self):
         cap = None
@@ -833,8 +833,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gamma", type=float, default=None, help="Initial visual gamma (0.4..2.2, default 1.0)")
     parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270, -90], default=None, help="Initial image rotation in degrees")
     parser.add_argument("--flip-h", dest="flip_h", action="store_true", default=None, help="Mirror image horizontally")
+    parser.add_argument("--no-flip-h", dest="flip_h", action="store_false", default=None, help="Disable horizontal mirror")
     parser.add_argument("--flip-v", dest="flip_v", action="store_true", default=None, help="Mirror image vertically")
+    parser.add_argument("--no-flip-v", dest="flip_v", action="store_false", default=None, help="Disable vertical mirror")
+    parser.add_argument("--markers", dest="markers_enabled", action="store_true", default=None, help="Start with min/max markers shown")
     parser.add_argument("--no-markers", dest="markers_enabled", action="store_false", default=None, help="Start with min/max markers hidden")
+    parser.add_argument("--line-profile", dest="profile_enabled", action="store_true", default=None, help="Start with A->P profile shown")
     parser.add_argument("--no-line-profile", dest="profile_enabled", action="store_false", default=None, help="Start with A->P profile hidden")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -852,6 +856,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iso-temp", type=float, default=None, help="Initial isotherm temperature in Celsius")
     parser.add_argument("--iso-band", type=float, default=None, help="Half-width in C/K for band isotherm (+/-)")
     parser.add_argument("--alarm", dest="iso_alarm", action="store_true", default=None, help="Enable isotherm alarm in ABOVE mode")
+    parser.add_argument("--no-alarm", dest="iso_alarm", action="store_false", default=None, help="Disable isotherm alarm")
+    parser.add_argument("--bilateral", dest="bilateral_enabled", action="store_true", default=None, help="Start with 3x3 bilateral filter enabled")
     parser.add_argument("--no-bilateral", dest="bilateral_enabled", action="store_false", default=None, help="Start with 3x3 bilateral filter disabled")
     parser.add_argument(
         "--bilateral-temp-sigma",
@@ -859,7 +865,9 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Temperature difference sigma in Celsius for 3x3 bilateral filter",
     )
+    parser.add_argument("--colorbar", dest="colorbar_enabled", action="store_true", default=None, help="Start with right colorbar panel shown")
     parser.add_argument("--no-colorbar", dest="colorbar_enabled", action="store_false", default=None, help="Start with right colorbar panel hidden")
+    parser.add_argument("--hud", dest="hud", action="store_true", default=None, help="Start with left HUD panel shown")
     parser.add_argument("--no-hud", dest="hud", action="store_false", default=None, help="Start with left HUD panel hidden")
     parser.add_argument("--clean-snap", action="store_true", help="Also save a HUD-free PNG on snapshot")
     parser.add_argument("--no-csv", action="store_true", help="Do not export .csv temperature matrix on snapshot")
@@ -1098,7 +1106,8 @@ def sample_line_profile(
     num_samples: int = 128,
 ):
     """
-    Samples bilinear-interpolated temperatures along the A -> P line segment.
+    Samples bilinear-interpolated temperatures along the A -> P line segment,
+    anchoring endpoints to the exact discrete sensor pixels of A and P for full consistency.
     Returns (vals_c, min_info, min_idx, max_info, max_idx) or None.
     """
     if anchor_sensor_pt is None or hover_heatmap_pos is None:
@@ -1108,10 +1117,10 @@ def sample_line_profile(
         return None
 
     cur_h, cur_w = temp_frame.shape[:2]
-    ax_f = max(0.0, min(cur_w - 1.0, float(anchor_sensor_pt[0])))
-    ay_f = max(0.0, min(cur_h - 1.0, float(anchor_sensor_pt[1])))
-    px_f = max(0.0, min(cur_w - 1.0, (float(hx) + 0.5) * float(cur_w) / max(1.0, float(out_w)) - 0.5))
-    py_f = max(0.0, min(cur_h - 1.0, (float(hy) + 0.5) * float(cur_h) / max(1.0, float(out_h)) - 0.5))
+    ax_f = float(max(0, min(cur_w - 1, int(anchor_sensor_pt[0]))))
+    ay_f = float(max(0, min(cur_h - 1, int(anchor_sensor_pt[1]))))
+    px_f = float(max(0, min(cur_w - 1, int(hx) * cur_w // max(1, int(out_w)))))
+    py_f = float(max(0, min(cur_h - 1, int(hy) * cur_h // max(1, int(out_h)))))
 
     if math.hypot(px_f - ax_f, py_f - ay_f) < 1.5:
         return None
@@ -1176,15 +1185,16 @@ def save_snapshot(
         suffix = ""
         idx = 0
 
-        # Create unique subfolder Snapshot_YYYY_MM_DD_hhmmss
+        # Atomically create unique subfolder Snapshot_YYYY_MM_DD_hhmmss
         while True:
             folder_name = f"Snapshot_{stamp_folder}{suffix}"
             target_dir = os.path.join(outdir, folder_name)
-            if not os.path.exists(target_dir):
-                os.makedirs(target_dir, exist_ok=True)
+            try:
+                os.makedirs(target_dir, exist_ok=False)
                 break
-            idx += 1
-            suffix = f"_{idx:02d}"
+            except FileExistsError:
+                idx += 1
+                suffix = f"_{idx:02d}"
 
         file_prefix = f"TC001_{stamp_file}{suffix}"
         npy_path = os.path.join(target_dir, f"{file_prefix}.npy")
@@ -1415,12 +1425,23 @@ def create_video_writer(outdir: str, width: int, height: int):
     stamp = time.strftime("%Y%m%d--%H%M%S")
     candidates = [("XVID", ".avi"), ("MJPG", ".avi"), ("mp4v", ".mp4")]
     for fourcc_str, ext in candidates:
-        filepath = os.path.join(outdir, f"{stamp}_output{ext}")
+        idx = 0
+        while True:
+            suffix = f"_{idx:02d}" if idx > 0 else ""
+            filepath = os.path.join(outdir, f"{stamp}{suffix}_output{ext}")
+            if not os.path.exists(filepath):
+                break
+            idx += 1
         fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
         writer = cv2.VideoWriter(filepath, fourcc, FPS, (int(width), int(height)))
         if writer.isOpened():
             return writer, filepath
         writer.release()
+        try:
+            if os.path.exists(filepath) and os.path.getsize(filepath) == 0:
+                os.remove(filepath)
+        except OSError:
+            pass
     return None, None
 
 
@@ -1487,10 +1508,13 @@ def render_status_bar(
     paused: bool = False,
     alarm_tripped: bool = False,
     alert_text: str = None,
+    recording: bool = False,
+    record_elapsed: str = "00:00:00",
+    show_rec_badge: bool = False,
 ) -> np.ndarray:
     """
     Renders a constant-height dark bottom status strip:
-      - Left  : (alert / ALARM / PAUSED / FFC), AVG, MIN, MAX, CTR, CUR, ISO
+      - Left  : (alert / ALARM / REC / PAUSED / FFC), AVG, MIN, MAX, CTR, CUR, ISO
       - Right : A, dT, A->P (min/avg/max), ROI (min/avg/max)
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -1553,6 +1577,8 @@ def render_status_bar(
         left_items = [("FFC", (0, 200, 255))] + left_items
     if paused:
         left_items = [("PAUSED", (0, 220, 255))] + left_items
+    if recording and show_rec_badge:
+        left_items = [(f"REC {record_elapsed}", (60, 80, 255))] + left_items
     if alarm_tripped:
         left_items = [("ALARM!", (50, 50, 255))] + left_items
     if alert_text:
@@ -1751,7 +1777,12 @@ def render_colorbar_panel(
     return panel
 
 
-def compute_hud_layout(sections_structure, path_items=None) -> dict:
+def compute_hud_layout(
+    sections_structure,
+    path_items=None,
+    max_path_lines: int = 4,
+    compact: bool = False,
+) -> dict:
     """
     Computes constant, scale-invariant left HUD dimensions (width, minimum required height,
     Unicode wrapped path lines, and font/line metrics) so the left panel never shrinks or clips vertically.
@@ -1761,9 +1792,12 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
     font_scale = 0.40  # 0.8x of legacy 0.50
     hdr_scale = 0.35
 
-    pad_x, pad_y = 10, 5
+    pad_x = 10
+    pad_y = 3 if compact else 5
     col_gap, key_gap = 8, 12
-    row_pad, hdr_pad, sep_gap = 2, 2, 2
+    row_pad = 1 if compact else 2
+    hdr_pad = 1 if compact else 2
+    sep_gap = 1 if compact else 2
 
     (lbl_tmpl_w, lbl_h), lbl_b = cv2.getTextSize("LINE PROFILE", font, font_scale, thickness)
     (val_tmpl_w, val_h), val_b = cv2.getTextSize("550.0+-10.0K (100.0%)", font, font_scale, thickness)
@@ -1792,8 +1826,8 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
             max_ascent = max(max_ascent, lh, vh, kh)
             max_descent = max(max_descent, lb, vb, kb)
 
-    line_h = max(13, max_ascent + max_descent + row_pad)
-    hdr_line_h = max(11, hdr_h + hdr_base + hdr_pad)
+    line_h = max(12 if compact else 13, max_ascent + max_descent + row_pad)
+    hdr_line_h = max(10 if compact else 11, hdr_h + hdr_base + hdr_pad)
     right_block_w = max(max_val_w + key_gap + max_key_w, max_valueless_key_w)
     panel_w = pad_x * 2 + max_lbl_w + col_gap + right_block_w
 
@@ -1803,7 +1837,7 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
 
     path_qfont = make_hud_path_font()
     path_fm = QtGui.QFontMetrics(path_qfont)
-    path_line_h = max(13, path_fm.height() + 1)
+    path_line_h = max(13, path_fm.height() + (0 if compact else 1))
     path_inner_pad_x = 4
     path_max_text_w = max(80, int(panel_w) - pad_x * 2 - path_inner_pad_x * 2)
 
@@ -1812,7 +1846,7 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
     if path_items:
         paths_total_h += 4  # gap above path cards inside SYSTEM
         for key, label, full_path, dimmed in path_items:
-            lines = wrap_path_lines(full_path, path_max_text_w, path_qfont, max_lines=4)
+            lines = wrap_path_lines(full_path, path_max_text_w, path_qfont, max_lines=max_path_lines)
             wrapped_paths.append(
                 {
                     "key": key,
@@ -2069,7 +2103,8 @@ class DarkCanvasWidget(QtWidgets.QWidget):
         return QtCore.QRect(draw_x, draw_y, draw_w, draw_h)
 
     def _map_to_source(self, wx: int, wy: int, clamp: bool = False):
-        rect = self._draw_rect
+        rect = self._compute_draw_rect()
+        self._draw_rect = rect
         if rect.isEmpty() or self._source_w <= 0 or self._source_h <= 0:
             return None
 
@@ -2284,14 +2319,19 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._desired_scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
         self.scale = self._desired_scale
 
-        # Precompute fixed HUD dimensions & minimum required height (including wrapped Unicode paths)
+        # Precompute fixed HUD dimensions & minimum required height (fitting screen height on 720p/768p)
         sample_sections = self._build_hud_sections(auto_thr=1.0, iso_pct=0.0, cmap_name="JET")
         cfg_label = "CONFIG (OFF)" if self.args.no_profile else "CONFIG PATH"
         path_items = [
             ("save_dir", "SAVE PATH", self.save_dir, False),
             ("config_path", cfg_label, self.profile_path, bool(self.args.no_profile)),
         ]
-        self.hud_layout = compute_hud_layout(sample_sections, path_items=path_items)
+        self.hud_layout = compute_hud_layout(sample_sections, path_items=path_items, max_path_lines=4, compact=False)
+        _, avail_h, _ = self._screen_available_client_size()
+        if self.hud_layout["min_h"] + STATUS_BAR_H > avail_h:
+            self.hud_layout = compute_hud_layout(sample_sections, path_items=path_items, max_path_lines=2, compact=True)
+        if self.hud_layout["min_h"] + STATUS_BAR_H > avail_h:
+            self.hud_layout = compute_hud_layout(sample_sections, path_items=path_items, max_path_lines=1, compact=True)
 
         self.scale = self._clamp_scale(self._desired_scale)
 
@@ -2561,6 +2601,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         else:
             self.iso_temp = 30.0
 
+    def _is_cached_display_mode(self) -> bool:
+        return self.paused or self._frozen_frame_count >= 2
+
     def on_camera_status(self, online: bool, message: str):
         self.camera_online = online
         self.camera_status_msg = message
@@ -2588,7 +2631,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
     def _on_copy_flash_expired(self):
         self._copied_flash_key = None
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_copy_path_clicked(self, key: str):
@@ -2608,7 +2651,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._copied_flash_key = key
         self._copied_flash_until = time.monotonic() + 1.5
         self._copy_flash_timer.start(1550)
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_mouse_move(self, x: int, y: int):
@@ -2618,13 +2661,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         else:
             self.hover_pos = (int(x), int(y))
             self._hovered_copy_key = self._find_hovered_copy_key(int(x), int(y))
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_mouse_left(self):
         self.hover_pos = None
         self._hovered_copy_key = None
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_anchor_set(self, x: int, y: int):
@@ -2636,19 +2679,19 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             sx = max(0, min(cur_w - 1, hx * cur_w // out_w))
             sy = max(0, min(cur_h - 1, hy * cur_h // out_h))
             self.anchor_sensor_pt = (sx, sy)
-            if self.paused:
+            if self._is_cached_display_mode():
                 self._rerender_cached_temp()
 
     def _on_anchor_clear(self):
         self.anchor_sensor_pt = None
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_roi_clear(self):
         self.roi_sensor_rect = None
         self._roi_drag_start = None
         self._roi_drag_cur = None
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _display_to_sensor_clamped(self, x: int, y: int):
@@ -2669,13 +2712,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         sx, sy = self._display_to_sensor_clamped(x, y)
         self._roi_drag_start = (sx, sy)
         self._roi_drag_cur = (sx, sy)
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _on_roi_drag_update(self, x: int, y: int):
         if self._roi_drag_start is not None:
             self._roi_drag_cur = self._display_to_sensor_clamped(x, y)
-            if self.paused:
+            if self._is_cached_display_mode():
                 self._rerender_cached_temp()
 
     def _on_roi_drag_finish(self, x: int, y: int):
@@ -2688,7 +2731,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.roi_sensor_rect = (rx0, ry0, rx1, ry1)
         self._roi_drag_start = None
         self._roi_drag_cur = None
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
 
     def _place_window_centered(self, width: int, height: int):
@@ -2726,15 +2769,17 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             return apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=self.bilateral_temp_sigma)
         return tempnr_frame
 
-    def _recompute_paused_processed_temp(self):
+    def _recompute_cached_processed_temp(self):
         if self.last_raw_oriented_temp is None:
             self._rerender_cached_temp()
             return
         self.last_processed_temp = self._process_raw_oriented_frame(self.last_raw_oriented_temp, update_temporal=False)
+        ffc_active = (not self.paused) and (2 <= self._frozen_frame_count <= 60)
+        stream_frozen = (not self.paused) and (self._frozen_frame_count > 60)
         self._render_from_processed_temp(
             self.last_processed_temp,
-            ffc_active=False,
-            stream_frozen=False,
+            ffc_active=ffc_active,
+            stream_frozen=stream_frozen,
             write_video=False,
             update_trackers=True,
         )
@@ -2780,11 +2825,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale = self._clamp_scale(self._desired_scale)
             self._apply_window_constraints(center=True)
 
-        if self.paused and self.last_processed_temp is not None:
+        if self._is_cached_display_mode() and self.last_processed_temp is not None:
+            ffc_active = (not self.paused) and (2 <= self._frozen_frame_count <= 60)
+            stream_frozen = (not self.paused) and (self._frozen_frame_count > 60)
             self._render_from_processed_temp(
                 self.last_processed_temp,
-                ffc_active=False,
-                stream_frozen=False,
+                ffc_active=ffc_active,
+                stream_frozen=stream_frozen,
                 write_video=False,
                 update_trackers=True,
             )
@@ -2804,8 +2851,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
             self._last_max_state = None
             self._last_min_state = None
-            if self.paused and self.last_raw_oriented_temp is not None:
-                self._recompute_paused_processed_temp()
+            if self._is_cached_display_mode() and self.last_raw_oriented_temp is not None:
+                self._recompute_cached_processed_temp()
                 return True
         return False
 
@@ -2936,8 +2983,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
             self._last_max_state = None
             self._last_min_state = None
-            if self.paused:
-                self._recompute_paused_processed_temp()
+            if self._is_cached_display_mode():
+                self._recompute_cached_processed_temp()
                 return
         elif action == "EMISS_DOWN":
             self.emissivity = max(0.10, round(self.emissivity - 0.01, 2))
@@ -2947,8 +2994,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
             self._last_max_state = None
             self._last_min_state = None
-            if self.paused:
-                self._recompute_paused_processed_temp()
+            if self._is_cached_display_mode():
+                self._recompute_cached_processed_temp()
                 return
         elif action == "TREFL_UP":
             self.t_refl = min(200.0, round(self.t_refl + 1.0, 1))
@@ -2959,8 +3006,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.scale_bounds.reset()
                 self._last_max_state = None
                 self._last_min_state = None
-                if self.paused:
-                    self._recompute_paused_processed_temp()
+                if self._is_cached_display_mode():
+                    self._recompute_cached_processed_temp()
                     return
         elif action == "TREFL_DOWN":
             self.t_refl = max(-40.0, round(self.t_refl - 1.0, 1))
@@ -2971,8 +3018,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.scale_bounds.reset()
                 self._last_max_state = None
                 self._last_min_state = None
-                if self.paused:
-                    self._recompute_paused_processed_temp()
+                if self._is_cached_display_mode():
+                    self._recompute_cached_processed_temp()
                     return
         elif action == "CAL_UP":
             step = 0.1 if (event.modifiers() & QtCore.Qt.ShiftModifier) else 0.5
@@ -3030,8 +3077,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
             self._last_max_state = None
             self._last_min_state = None
-            if self.paused:
-                self._recompute_paused_processed_temp()
+            if self._is_cached_display_mode():
+                self._recompute_cached_processed_temp()
                 return
         elif action == "COLORBAR":
             if self.recording:
@@ -3099,7 +3146,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.toggle_fullscreen()
             return
 
-        if self.paused:
+        if self._is_cached_display_mode():
             self._rerender_cached_temp()
         super().keyPressEvent(event)
 
@@ -3533,6 +3580,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             paused=self.paused,
             alarm_tripped=alarm_tripped,
             alert_text=self._active_alert(stream_frozen=stream_frozen),
+            recording=self.recording,
+            record_elapsed=self.elapsed_str,
+            show_rec_badge=(self.recording and not self.hud),
         )
         display_img = np.vstack([main_scene, status_bar])
         self.last_display_img = display_img
@@ -3600,6 +3650,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         )
 
     def closeEvent(self, event: QtGui.QCloseEvent):
+        self.hide()
         if not self.args.no_profile:
             save_user_profile(self._export_profile_dict(), self.profile_path)
         self.offline_timer.stop()
@@ -3609,9 +3660,20 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if self.video_writer is not None:
             self.video_writer.release()
             self.video_writer = None
-        if self.worker is not None and self.worker.isRunning():
-            self.worker.requestInterruption()
-            self.worker.wait(1500)
+        if self.worker is not None:
+            try:
+                self.worker.frame_available.disconnect(self.on_frame_available)
+            except Exception:
+                pass
+            try:
+                self.worker.status_changed.disconnect(self.on_camera_status)
+            except Exception:
+                pass
+            if self.worker.isRunning():
+                self.worker.requestInterruption()
+                if not self.worker.wait(3000):
+                    self.worker.terminate()
+                    self.worker.wait(500)
         super().closeEvent(event)
 
 
