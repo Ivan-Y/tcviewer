@@ -9,9 +9,14 @@ fixed-size left HUD sidebar with Unicode-safe wrapped & clickable copyable SAVE/
 unified FULL VIEW MODE (H) toggling HUD + Colorbar + Line Profile simultaneously,
 FFC shutter freeze & stream freeze detection, pause/freeze frame (Space),
 A->P line temperature profile with min/max markers and status bar readout,
-PNG+NPY+CSV+JSON snapshots, time-paced video recording, calibration offset (+/-10 C),
-emissivity & T_refl, Celsius/Kelvin switching, gamma + contrast + Gaussian blur (0.0..2.0 step 0.5),
-isotherm + band width + alarm, locked scale range shifting, ROI stats, and optional High/Low gain bridge.
+PNG+NPY+CSV+JSON snapshots (plus _sr2x.npy when MFSR is active), time-paced video recording,
+1-point user NUC flat-field calibration (K / Shift+K), Wavelet-FFT column/row destriping (;),
+2X Multi-Frame Super-Resolution with sub-pixel ECC registration (Tab),
+Laplacian-regularized Wiener PSF deconvolution ('),
+FLIR-style Guided-Filter DDE + Plateau Histogram Equalization tone mapping (G / , / .),
+calibration offset (+/-10 C), emissivity & T_refl, Celsius/Kelvin switching,
+gamma + contrast + Gaussian blur (0.0..2.0 step 0.5), isotherm + band width + alarm,
+locked scale range shifting, ROI stats, and optional High/Low gain bridge.
 """
 
 import argparse
@@ -54,6 +59,9 @@ FPS = 25.0
 KELVIN_OFFSET = 273.15
 TEMPORAL_PRESETS = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256]
 ISOTHERM_MODES = ("off", "above", "band")
+DDE_MODES = ("off", "dde", "dde_phe")
+DECONV_LEVELS = (0.0, 0.4, 0.7, 1.0)
+NUC_CAPTURE_FRAMES = 32
 PROFILE_PATH = os.path.expanduser("~/.config/tc001_viewer.json")
 WINDOW_NAME = "TC001 Viewer"
 HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
@@ -91,8 +99,14 @@ DEFAULT_PROFILE = {
     "emissivity": 1.0,
     "t_refl": 25.0,
     "temp_frames": 2,
-    "bilateral_enabled": True,
-    "bilateral_temp_sigma": 1.5,
+    "bilateral_enabled": False,
+    "bilateral_temp_sigma": 0.25,
+    "destripe_enabled": True,
+    "nuc_enabled": True,
+    "dde_mode": "dde",
+    "dde_strength": 1.25,
+    "deconv_strength": 0.4,
+    "mfsr_enabled": False,
     "colorbar_enabled": True,
     "hud": True,
     "markers_enabled": True,
@@ -134,6 +148,12 @@ PHYSICAL_KEY_GROUPS = {
     "ISO_BAND_DOWN": {ord("["), ord("х"), ord("Х")},
     "ISO_BAND_UP": {ord("]"), ord("ъ"), ord("Ъ"), ord("ї"), ord("Ї")},
     "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
+    "DDE_MODE": {ord("g"), ord("G"), ord("п"), ord("П")},
+    "DDE_DOWN": {ord(","), ord("<"), ord("б"), ord("Б")},
+    "DDE_UP": {ord("."), ord(">"), ord("ю"), ord("Ю")},
+    "DESTRIPE": {ord(";"), ord(":"), ord("ж"), ord("Ж")},
+    "DECONV_STEP": {ord("'"), ord('"'), ord("э"), ord("Э")},
+    "NUC_ACTION": {ord("k"), ord("K"), ord("л"), ord("Л")},
     "SCALE_LOCK": {ord("l"), ord("L"), ord("д"), ord("Д")},
     "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
     "FULL_VIEW": {ord("h"), ord("H"), ord("р"), ord("Р")},
@@ -160,11 +180,17 @@ KEYBINDINGS_LINES = [
     "LT - RT : SHIFT LOCKED SCALE BOUNDS (SHIFT: NARROW / WIDEN SPAN)",
     "U       : TOGGLE UNITS (CELSIUS C / KELVIN K)",
     "X       : TOGGLE GAIN RANGE (HIGH / LOW, REQUIRES P2Pro_cmd)",
+    "K       : 1-PT USER NUC TOGGLE / CAPTURE (SHIFT+K: RECALIBRATE ON CAP)",
+    ";       : TOGGLE WAVELET-FFT DESTRIPING (COL/ROW FPN)",
+    "G       : DETAIL MODE (OFF -> DDE -> DDE+PHE, VISUAL ONLY)",
+    ", - .   : DDE DETAIL STRENGTH - / + 0.25 (0.50..3.00)",
+    "'       : PSF WIENER DECONVOLUTION (OFF / 0.4 / 0.7 / 1.0, VISUAL ONLY)",
+    "TAB     : TOGGLE 2X SUPER-RESOLUTION (MFSR SUB-PIXEL STACKING)",
     "I       : ISOTHERM MODE (OFF -> ABOVE -> BAND)",
     "J - N   : ISOTHERM TEMP + / - 0.5 (ALSO + / -)",
     "[ - ]   : ISOTHERM BAND HALF-WIDTH - / + 0.2 (0.2..25.0)",
     "5       : TOGGLE ISOTHERM ALARM (IN ABOVE MODE)",
-    "B       : TOGGLE 3X3 BILATERAL FILTER",
+    "B       : TOGGLE 3X3 BILATERAL FILTER (VISUAL ONLY)",
     "L       : LOCK / UNLOCK SCALE BOUNDS",
     "M       : NEXT COLORMAP",
     "H       : FULL VIEW MODE (TOGGLE HUD + COLORBAR + LINE PROFILE)",
@@ -211,6 +237,11 @@ def resolve_filesystem_path(path_arg: str, default_path: str) -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+def derive_nuc_path(profile_path: str) -> str:
+    parent = os.path.dirname(profile_path) or os.path.expanduser("~/.config")
+    return os.path.join(parent, "tc001_nuc_map.npz")
+
+
 def make_hud_path_font() -> QtGui.QFont:
     font = QtGui.QFont()
     font.setPixelSize(11)
@@ -237,7 +268,6 @@ def wrap_path_lines(
 
     fm = QtGui.QFontMetrics(qfont)
 
-    # Tokenize keeping path separators attached to the segment end
     tokens = []
     cur = []
     for ch in path_str:
@@ -263,7 +293,6 @@ def wrap_path_lines(
         if qt_text_width(fm, tok) <= max_width_px:
             line_buf = tok
         else:
-            # Segment itself is wider than max_width_px -> split by characters
             chunk = ""
             for ch in tok:
                 if qt_text_width(fm, chunk + ch) <= max_width_px or not chunk:
@@ -279,7 +308,6 @@ def wrap_path_lines(
     if max_lines > 0 and len(lines) > max_lines:
         kept = lines[: max_lines - 1]
         tail_source = "".join(lines[max_lines - 1 :])
-        # Keep the tail of the path so the filename / final folder remains visible
         trimmed = tail_source
         while trimmed and qt_text_width(fm, "..." + trimmed) > max_width_px:
             trimmed = trimmed[1:]
@@ -364,7 +392,6 @@ def build_dark_palette() -> QtGui.QPalette:
 
 
 def match_qt_action(event: QtGui.QKeyEvent):
-    # Do not hijack system shortcuts like Ctrl+C, Ctrl+W, Alt+F4
     KM = QtCore.Qt.KeyboardModifier
     if event.modifiers() & (KM.ControlModifier | KM.AltModifier | KM.MetaModifier):
         return None
@@ -383,6 +410,8 @@ def match_qt_action(event: QtGui.QKeyEvent):
         return "LOCK_RIGHT"
     if key_code == int(K.Key_Space):
         return "PAUSE"
+    if key_code in (int(K.Key_Tab), int(K.Key_Backtab)):
+        return "MFSR_TOGGLE"
     if key_code == int(K.Key_Backspace):
         return "RESET_MEAS"
     if key_code == int(K.Key_Home):
@@ -415,6 +444,13 @@ def step_temporal_frames(current: int, direction: int) -> int:
         if p < current:
             return p
     return TEMPORAL_PRESETS[0]
+
+
+def step_deconv_level(current: float) -> float:
+    for lvl in DECONV_LEVELS:
+        if lvl > current + 0.05:
+            return lvl
+    return DECONV_LEVELS[0]
 
 
 def clamp_blur_level(value: float) -> float:
@@ -488,6 +524,8 @@ def load_user_profile(path: str = PROFILE_PATH) -> dict:
                             cfg[key] = default_val
                 if cfg["iso_mode"] not in ISOTHERM_MODES:
                     cfg["iso_mode"] = DEFAULT_PROFILE["iso_mode"]
+                if cfg["dde_mode"] not in DDE_MODES:
+                    cfg["dde_mode"] = DEFAULT_PROFILE["dde_mode"]
     except Exception:
         pass
     return cfg
@@ -516,7 +554,7 @@ class TC001HardwareBridge:
     def __init__(self):
         self._cmd_mod = None
         self._dev = None
-        self._gain_mode = 1  # 1 = High Gain (-20..150 C), 0 = Low Gain (150..550 C)
+        self._gain_mode = 1
         self._module_available = True
         try:
             if importlib.util.find_spec("P2Pro") is None:
@@ -874,9 +912,12 @@ class ScaleBoundsController:
 
 
 class TemporalTempFilter:
-    """Motion-aware temporal filter with smooth transition weights to avoid low-contrast ghosting."""
+    """
+    Motion-aware temporal EMA filter whose low-change knee adapts to measured sensor noise
+    instead of using a coarse fixed 0.30 C threshold, reducing smearing on slow thermal drifts.
+    """
 
-    def __init__(self, num_frames: int = 2, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
+    def __init__(self, num_frames: int = 2, alpha_fast: float = 0.85, delta_thresh: float = 2.0):
         self.num_frames = nearest_temporal_preset(num_frames)
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = max(0.5, float(delta_thresh))
@@ -899,7 +940,7 @@ class TemporalTempFilter:
             return 1.0
         return 2.0 / (self.num_frames + 1.0)
 
-    def update(self, temp_frame: np.ndarray) -> np.ndarray:
+    def update(self, temp_frame: np.ndarray, noise_sigma: float = 0.05) -> np.ndarray:
         cur = temp_frame.astype(np.float32, copy=False)
         if self.num_frames <= 1:
             self.state = None
@@ -910,8 +951,8 @@ class TemporalTempFilter:
             return self.state.copy()
 
         diff = np.abs(cur - self.state)
-        low_knee = 0.30
-        ramp = np.clip((diff - low_knee) / max(0.1, self.delta_thresh - low_knee), 0.0, 1.0)
+        low_knee = max(0.06, min(0.30, 2.5 * float(noise_sigma)))
+        ramp = np.clip((diff - low_knee) / max(0.15, self.delta_thresh - low_knee), 0.0, 1.0)
         weights = (self.alpha_static + (self.alpha_fast - self.alpha_static) * ramp).astype(np.float32)
         self.state = (1.0 - weights) * self.state + weights * cur
         return self.state.copy()
@@ -920,8 +961,367 @@ class TemporalTempFilter:
         self.state = None
 
 
-def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) -> np.ndarray:
-    """Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius)."""
+# ---------------------------------------------------------------------------
+# 3.2: 1-POINT USER NUC + WAVELET-FFT DESTRIPING (SENSOR-NATIVE)
+# ---------------------------------------------------------------------------
+class UserNucCalibrator:
+    """
+    Captures a 32-frame uniform flat-field reference (e.g. lens cap) in sensor-native
+    coordinates (192x256), removes residual FPN offsets and dead/hot outlier pixels,
+    and optionally persists the NUC map to disk.
+    """
+
+    def __init__(self, nuc_path: str = None, enabled: bool = True):
+        self.nuc_path = nuc_path
+        self.enabled = bool(enabled)
+        self.offset_map = None
+        self.bad_mask = None
+        self.capturing = False
+        self._accum = None
+        self._count = 0
+        if self.nuc_path:
+            self._load()
+
+    def _load(self):
+        try:
+            if self.nuc_path and os.path.isfile(self.nuc_path):
+                with np.load(self.nuc_path) as data:
+                    off = data["offset_map"].astype(np.float32)
+                    bad = data["bad_mask"].astype(bool)
+                    if off.shape == (SENSOR_H, SENSOR_W) and bad.shape == (SENSOR_H, SENSOR_W):
+                        self.offset_map = off
+                        self.bad_mask = bad
+        except Exception:
+            self.offset_map = None
+            self.bad_mask = None
+
+    def _save(self):
+        if not self.nuc_path or self.offset_map is None or self.bad_mask is None:
+            return
+        try:
+            parent = os.path.dirname(self.nuc_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp = f"{self.nuc_path}.npz.tmp"
+            with open(tmp, "wb") as fh:
+                np.savez_compressed(fh, offset_map=self.offset_map, bad_mask=self.bad_mask)
+            os.replace(tmp, self.nuc_path)
+        except Exception:
+            pass
+
+    @property
+    def has_map(self) -> bool:
+        return self.offset_map is not None
+
+    @property
+    def progress_str(self) -> str:
+        if self.capturing:
+            return f"CAP {self._count}/{NUC_CAPTURE_FRAMES}"
+        if not self.has_map:
+            return "NONE"
+        return "ON" if self.enabled else "OFF"
+
+    def start_capture(self):
+        self.capturing = True
+        self._accum = np.zeros((SENSOR_H, SENSOR_W), dtype=np.float64)
+        self._count = 0
+
+    def feed_raw_frame(self, raw_sensor_temp: np.ndarray) -> bool:
+        """Feeds one sensor-native frame during capture. Returns True on completion."""
+        if not self.capturing or self._accum is None:
+            return False
+        if raw_sensor_temp.shape != (SENSOR_H, SENSOR_W):
+            return False
+
+        self._accum += raw_sensor_temp.astype(np.float64)
+        self._count += 1
+        if self._count >= NUC_CAPTURE_FRAMES:
+            mean_map = self._accum / float(self._count)
+            med = float(np.median(mean_map))
+            offset = (mean_map - med).astype(np.float32)
+            bad = np.abs(offset) > 3.0
+            offset[bad] = 0.0
+            self.offset_map = offset
+            self.bad_mask = bad
+            self.enabled = True
+            self.capturing = False
+            self._accum = None
+            self._save()
+            return True
+        return False
+
+    def apply(self, raw_sensor_temp: np.ndarray) -> np.ndarray:
+        if not self.enabled or self.offset_map is None:
+            return raw_sensor_temp
+        if raw_sensor_temp.shape != self.offset_map.shape:
+            return raw_sensor_temp
+
+        out = (raw_sensor_temp - self.offset_map).astype(np.float32, copy=False)
+        if self.bad_mask is not None and np.any(self.bad_mask):
+            med = cv2.medianBlur(out, 3)
+            out = out.copy()
+            out[self.bad_mask] = med[self.bad_mask]
+        return out
+
+
+def _haar_dwt2(arr: np.ndarray):
+    a = arr[0::2, 0::2]
+    b = arr[0::2, 1::2]
+    c = arr[1::2, 0::2]
+    d = arr[1::2, 1::2]
+    ll = 0.5 * (a + b + c + d)
+    lh = 0.5 * (a + b - c - d)
+    hl = 0.5 * (a - b + c - d)
+    hh = 0.5 * (a - b - c + d)
+    return ll, lh, hl, hh
+
+
+def _haar_idwt2(ll: np.ndarray, lh: np.ndarray, hl: np.ndarray, hh: np.ndarray) -> np.ndarray:
+    h2, w2 = ll.shape
+    out = np.empty((h2 * 2, w2 * 2), dtype=np.float32)
+    out[0::2, 0::2] = 0.5 * (ll + lh + hl + hh)
+    out[0::2, 1::2] = 0.5 * (ll + lh - hl - hh)
+    out[1::2, 0::2] = 0.5 * (ll - lh + hl - hh)
+    out[1::2, 1::2] = 0.5 * (ll - lh - hl + hh)
+    return out
+
+
+def apply_wavelet_fft_destripe(
+    temp_sensor: np.ndarray,
+    levels: int = 3,
+    sigma_bins: float = 1.25,
+    max_delta_c: float = 0.30,
+) -> np.ndarray:
+    """
+    Münch-style 2D Haar Wavelet-FFT destriping in pure NumPy.
+    Damps low-frequency column (HL) and row (LH) readout FPN stripes while
+    clamping per-pixel correction to +/-`max_delta_c` to protect real scene edges.
+    """
+    src = temp_sensor.astype(np.float32, copy=False)
+    h, w = src.shape[:2]
+    mult = 1 << max(1, int(levels))
+    pad_h = (mult - (h % mult)) % mult
+    pad_w = (mult - (w % mult)) % mult
+    work = cv2.copyMakeBorder(src, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101) if (pad_h or pad_w) else src
+
+    coeffs = []
+    cur = work
+    for _ in range(levels):
+        ll, lh, hl, hh = _haar_dwt2(cur)
+
+        # Vertical stripes live in HL (constant along axis 0)
+        fy = np.arange(hl.shape[0] // 2 + 1, dtype=np.float32)
+        notch_y = (1.0 - np.exp(-(fy * fy) / (2.0 * sigma_bins * sigma_bins))).astype(np.float32)
+        f_hl = np.fft.rfft(hl, axis=0)
+        hl_clean = np.fft.irfft(f_hl * notch_y[:, None], n=hl.shape[0], axis=0).astype(np.float32)
+
+        # Horizontal stripes live in LH (constant along axis 1)
+        fx = np.arange(lh.shape[1] // 2 + 1, dtype=np.float32)
+        notch_x = (1.0 - np.exp(-(fx * fx) / (2.0 * sigma_bins * sigma_bins))).astype(np.float32)
+        f_lh = np.fft.rfft(lh, axis=1)
+        lh_clean = np.fft.irfft(f_lh * notch_x[None, :], n=lh.shape[1], axis=1).astype(np.float32)
+
+        coeffs.append((lh_clean, hl_clean, hh))
+        cur = ll
+
+    for lh_c, hl_c, hh_c in reversed(coeffs):
+        cur = _haar_idwt2(cur, lh_c, hl_c, hh_c)
+
+    reconstructed = cur[:h, :w]
+    delta = np.clip(reconstructed - src, -float(max_delta_c), float(max_delta_c))
+    return (src + delta).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# 3.3: 2X MULTI-FRAME SUPER-RESOLUTION & WIENER PSF DECONVOLUTION
+# ---------------------------------------------------------------------------
+class SuperResAccumulator:
+    """
+    Incremental 2X sub-pixel Multi-Frame Super-Resolution (MFSR) engine.
+    Aligns pre-temporal cleaned temperature frames via ECC (Euclidean sub-pixel warp)
+    and splats samples onto a 2X grid (Drizzle) with adaptive local decay for slow changes.
+    """
+
+    def __init__(self):
+        self.ref_norm = None
+        self.hr_sum = None
+        self.hr_weight = None
+        self.shape_lr = None
+        self.frame_count = 0
+
+    def reset(self):
+        self.ref_norm = None
+        self.hr_sum = None
+        self.hr_weight = None
+        self.shape_lr = None
+        self.frame_count = 0
+
+    @staticmethod
+    def _normalize_for_ecc(img: np.ndarray) -> np.ndarray:
+        lo, hi = np.percentile(img, (1.0, 99.0))
+        span = max(0.5, float(hi - lo))
+        return np.clip((img - float(lo)) / span, 0.0, 1.0).astype(np.float32)
+
+    def _init_from_frame(self, cur: np.ndarray, cur_norm: np.ndarray):
+        h, w = cur.shape[:2]
+        self.shape_lr = (h, w)
+        self.ref_norm = cur_norm
+        self.hr_sum = np.zeros((h * 2, w * 2), dtype=np.float32)
+        self.hr_weight = np.zeros((h * 2, w * 2), dtype=np.float32)
+        self.hr_sum[0::2, 0::2] = cur
+        self.hr_weight[0::2, 0::2] = 1.0
+        self.frame_count = 1
+
+    def update(self, temp_frame: np.ndarray, noise_sigma: float = 0.05) -> np.ndarray:
+        cur = temp_frame.astype(np.float32, copy=False)
+        h, w = cur.shape[:2]
+        cur_norm = self._normalize_for_ecc(cur)
+
+        if self.hr_sum is None or self.shape_lr != (h, w) or self.ref_norm is None:
+            self._init_from_frame(cur, cur_norm)
+            return cv2.resize(cur, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+
+        warp = np.eye(2, 3, dtype=np.float32)
+        scene_std = float(np.std(cur))
+        aligned_ok = True
+
+        if scene_std >= 0.08:
+            criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 1e-3)
+            try:
+                cc, warp = cv2.findTransformECC(
+                    self.ref_norm,
+                    cur_norm,
+                    warp,
+                    cv2.MOTION_EUCLIDEAN,
+                    criteria,
+                )
+                dx = float(warp[0, 2])
+                dy = float(warp[1, 2])
+                ang = abs(math.atan2(float(warp[1, 0]), float(warp[0, 0])))
+                if cc < 0.65 or math.hypot(dx, dy) > 8.0 or ang > 0.09:
+                    aligned_ok = False
+            except cv2.error:
+                aligned_ok = False
+
+        if not aligned_ok:
+            self._init_from_frame(cur, cur_norm)
+            return cv2.resize(cur, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+
+        hr_w, hr_h = w * 2, h * 2
+        sparse_t = np.zeros((hr_h, hr_w), dtype=np.float32)
+        sparse_w = np.zeros((hr_h, hr_w), dtype=np.float32)
+        sparse_t[0::2, 0::2] = cur
+        sparse_w[0::2, 0::2] = 1.0
+
+        warp_hr = warp.copy()
+        warp_hr[:, 2] *= 2.0
+        warp_flags = cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP
+
+        warped_t = cv2.warpAffine(
+            sparse_t, warp_hr, (hr_w, hr_h), flags=warp_flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+        warped_w = cv2.warpAffine(
+            sparse_w, warp_hr, (hr_w, hr_h), flags=warp_flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+
+        hit = warped_w > 0.05
+        has_prev = self.hr_weight > 1e-3
+        prev_est = self.hr_sum / np.maximum(self.hr_weight, 1e-3)
+        cur_sample = warped_t / np.maximum(warped_w, 1e-3)
+        diff = np.where(hit & has_prev, np.abs(cur_sample - prev_est), 0.0)
+
+        chg_thresh = max(0.35, 4.0 * float(noise_sigma))
+        ramp = np.clip((diff - chg_thresh) / max(0.25, 2.0 - chg_thresh), 0.0, 1.0)
+        decay_map = np.where(hit, 0.92 - 0.67 * ramp, 0.96).astype(np.float32)
+
+        self.hr_sum = self.hr_sum * decay_map + warped_t
+        self.hr_weight = self.hr_weight * decay_map + warped_w
+        self.frame_count = min(999, self.frame_count + 1)
+
+        cur_aligned_lr = cv2.warpAffine(
+            cur, warp, (w, h), flags=warp_flags, borderMode=cv2.BORDER_REPLICATE
+        )
+        fallback_hr = cv2.resize(cur_aligned_lr, (hr_w, hr_h), interpolation=cv2.INTER_CUBIC).astype(np.float32)
+        valid = self.hr_weight >= 1e-3
+        return np.where(valid, self.hr_sum / np.maximum(self.hr_weight, 1e-3), fallback_hr).astype(np.float32)
+
+
+class WienerDeconvCache:
+    """
+    Caches padded Gaussian PSF + Laplacian OTF for fast Laplacian-regularized
+    Wiener deconvolution in frequency domain, with local anti-ringing clamping.
+    """
+
+    def __init__(self):
+        self._key = None
+        self._h_conj = None
+        self._h_mag2 = None
+        self._lap_mag2 = None
+
+    def _get_otf(self, ph: int, pw: int, sigma_psf: float):
+        key = (int(ph), int(pw), round(float(sigma_psf), 3))
+        if key == self._key and self._h_conj is not None:
+            return self._h_conj, self._h_mag2, self._lap_mag2
+
+        # Centered Gaussian PSF rolled so peak sits at (0, 0) for zero-phase FFT
+        yy = np.fft.fftfreq(ph)[:, None] * ph
+        xx = np.fft.fftfreq(pw)[None, :] * pw
+        psf = np.exp(-0.5 * (xx * xx + yy * yy) / max(1e-4, sigma_psf * sigma_psf)).astype(np.float32)
+        psf /= np.sum(psf)
+        h_otf = np.fft.rfft2(psf)
+
+        lap = np.zeros((ph, pw), dtype=np.float32)
+        lap[0, 0] = -4.0
+        lap[0, 1] = 1.0
+        lap[0, -1] = 1.0
+        lap[1, 0] = 1.0
+        lap[-1, 0] = 1.0
+        l_otf = np.fft.rfft2(lap)
+
+        self._key = key
+        self._h_conj = np.conj(h_otf)
+        self._h_mag2 = (h_otf.real * h_otf.real + h_otf.imag * h_otf.imag).astype(np.float32)
+        self._lap_mag2 = (l_otf.real * l_otf.real + l_otf.imag * l_otf.imag).astype(np.float32)
+        return self._h_conj, self._h_mag2, self._lap_mag2
+
+    def apply(
+        self,
+        temp_img: np.ndarray,
+        strength: float,
+        noise_sigma: float = 0.04,
+        hr_factor: float = 1.0,
+    ) -> np.ndarray:
+        s = max(0.0, min(1.0, float(strength)))
+        if s <= 1e-4:
+            return temp_img
+
+        src = temp_img.astype(np.float32, copy=False)
+        h, w = src.shape[:2]
+        pad = 16
+        padded = cv2.copyMakeBorder(src, pad, pad, pad, pad, cv2.BORDER_REFLECT_101)
+        ph, pw = padded.shape[:2]
+
+        mean_val = float(np.mean(padded, dtype=np.float64))
+        centered = padded - mean_val
+
+        sigma_psf = 0.65 * float(hr_factor)
+        h_conj, h_mag2, lap_mag2 = self._get_otf(ph, pw, sigma_psf)
+
+        lam = max(0.008, (0.075 - 0.060 * s)) + 0.15 * max(0.0, float(noise_sigma) - 0.03)
+        denom = h_mag2 + np.float32(lam) * lap_mag2 + 1e-6
+        deconv_pad = np.fft.irfft2(np.fft.rfft2(centered) * (h_conj / denom), s=(ph, pw)).astype(np.float32)
+        deconv = deconv_pad[pad : pad + h, pad : pad + w] + mean_val
+
+        # Anti-ringing clamp against local 3x3 neighborhood bounds
+        kernel = np.ones((3, 3), dtype=np.uint8)
+        lmin = cv2.erode(src, kernel)
+        lmax = cv2.dilate(src, kernel)
+        margin = 0.15 * (lmax - lmin)
+        return np.clip(deconv, lmin - margin, lmax + margin).astype(np.float32)
+
+
+def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 0.25) -> np.ndarray:
+    """Edge-preserving 3x3 bilateral filter on temperature matrix (visualization branch)."""
     src = temp_frame.astype(np.float32, copy=False)
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
 
@@ -960,14 +1360,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--iso-band", type=float, default=None, help="Half-width in C/K for band isotherm (+/-)")
     parser.add_argument("--alarm", dest="iso_alarm", action="store_true", default=None, help="Enable isotherm alarm in ABOVE mode")
     parser.add_argument("--no-alarm", dest="iso_alarm", action="store_false", default=None, help="Disable isotherm alarm")
-    parser.add_argument("--bilateral", dest="bilateral_enabled", action="store_true", default=None, help="Start with 3x3 bilateral filter enabled")
-    parser.add_argument("--no-bilateral", dest="bilateral_enabled", action="store_false", default=None, help="Start with 3x3 bilateral filter disabled")
+    parser.add_argument("--bilateral", dest="bilateral_enabled", action="store_true", default=None, help="Enable 3x3 visual bilateral filter")
+    parser.add_argument("--no-bilateral", dest="bilateral_enabled", action="store_false", default=None, help="Disable 3x3 visual bilateral filter")
     parser.add_argument(
         "--bilateral-temp-sigma",
         type=float,
         default=None,
-        help="Temperature difference sigma in Celsius for 3x3 bilateral filter",
+        help="Temperature sigma in C for visual 3x3 bilateral filter",
     )
+    parser.add_argument("--destripe", dest="destripe_enabled", action="store_true", default=None, help="Enable Wavelet-FFT destriping")
+    parser.add_argument("--no-destripe", dest="destripe_enabled", action="store_false", default=None, help="Disable Wavelet-FFT destriping")
+    parser.add_argument("--nuc", dest="nuc_enabled", action="store_true", default=None, help="Enable saved 1-point user NUC if present")
+    parser.add_argument("--no-nuc", dest="nuc_enabled", action="store_false", default=None, help="Disable 1-point user NUC")
+    parser.add_argument("--dde", dest="dde_mode", type=str, choices=DDE_MODES, default=None, help="Detail enhancement mode: off, dde, or dde_phe")
+    parser.add_argument("--dde-strength", type=float, default=None, help="DDE detail boost strength (0.5..3.0)")
+    parser.add_argument("--deconv", dest="deconv_strength", type=float, default=None, help="Wiener PSF deconvolution strength (0.0..1.0)")
+    parser.add_argument("--mfsr", dest="mfsr_enabled", action="store_true", default=None, help="Start with 2X multi-frame super-resolution enabled")
+    parser.add_argument("--no-mfsr", dest="mfsr_enabled", action="store_false", default=None, help="Start with 2X multi-frame super-resolution disabled")
     parser.add_argument("--colorbar", dest="colorbar_enabled", action="store_true", default=None, help="Start with right colorbar panel shown")
     parser.add_argument("--no-colorbar", dest="colorbar_enabled", action="store_false", default=None, help="Start with right colorbar panel hidden")
     parser.add_argument("--hud", dest="hud", action="store_true", default=None, help="Start with left HUD panel shown")
@@ -1025,7 +1434,6 @@ def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
 
 
 def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
-    # Little-endian 16-bit telemetry: byte 0 is LSB (lo), byte 1 is MSB (hi)
     lo = thdata[..., 0].astype(np.uint16)
     hi = thdata[..., 1].astype(np.uint16)
     raw_frame = (hi << 8) | lo
@@ -1033,7 +1441,6 @@ def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
 
 
 def apply_orientation(temp_frame: np.ndarray, rotation_deg: int, flip_h: bool, flip_v: bool) -> np.ndarray:
-    """Applies rotation (0, 90 CW, 180, 270 CW) and subsequent H/V mirror flips."""
     out = temp_frame
     rot = normalize_rotation_deg(rotation_deg)
     if rot == 90:
@@ -1100,11 +1507,6 @@ def transform_rect_screen(rect, w: int, h: int, op: str):
 
 
 def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_refl_c: float) -> np.ndarray:
-    """
-    Applies radiometric emissivity compensation using T^4 approximation in Kelvin
-    (computed in float64 to avoid precision loss at low emissivity values).
-    When emissivity >= 0.999, returns input untouched to preserve exact factory calibration.
-    """
     eps = max(0.10, min(1.00, float(emissivity)))
     if eps >= 0.999:
         return apparent_c
@@ -1117,23 +1519,23 @@ def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_ref
 
 
 # ---------------------------------------------------------------------------
-# STAGE 5: DATA & METROLOGY CALCULATIONS (ON FILTERED TEMPERATURE MATRIX)
+# STAGE 5: DATA & METROLOGY CALCULATIONS (CLEAN RADIOMETRIC MATRIX)
 # ---------------------------------------------------------------------------
-def compute_auto_threshold(temp_frame: np.ndarray, max_val_c: float, min_val_c: float) -> float:
-    """
-    Computes an automatic extrema significance threshold directly from the frame:
-    - Estimates high-frequency spatial noise sigma via median horizontal neighbor delta
-    - Scales gently with frame dynamic range so minor ripples don't trigger on extreme scenes
-    """
+def estimate_noise_sigma(temp_frame: np.ndarray) -> float:
     diffs = np.abs(temp_frame[:, 1::2] - temp_frame[:, :-1:2])
-    noise_sigma = float(np.median(diffs)) / 0.9539
+    if diffs.size == 0:
+        return 0.04
+    return max(0.005, float(np.median(diffs)) / 0.9539)
+
+
+def compute_auto_threshold(temp_frame: np.ndarray, max_val_c: float, min_val_c: float) -> float:
+    noise_sigma = estimate_noise_sigma(temp_frame)
     span = max(0.0, float(max_val_c) - float(min_val_c))
     thr = max(0.8, 4.0 * noise_sigma, min(4.0, 0.08 * span))
     return min(6.0, float(thr))
 
 
 def locate_frame_extrema(temp_frame: np.ndarray):
-    """Finds min/max coordinates using 3x3 smoothed locator and reads exact matrix values there."""
     cur_h, cur_w = temp_frame.shape[:2]
     temp_locate = cv2.GaussianBlur(temp_frame, (3, 3), 0)
 
@@ -1179,7 +1581,6 @@ def compute_point_measurements(
     out_w: int,
     out_h: int,
 ):
-    """Computes anchor A, cursor P, and delta-T strictly from the processed temperature matrix."""
     cur_h, cur_w = temp_frame.shape[:2]
     anchor_temp = None
     if anchor_sensor_pt is not None:
@@ -1209,11 +1610,6 @@ def sample_line_profile(
     out_h: int,
     num_samples: int = 128,
 ):
-    """
-    Samples bilinear-interpolated temperatures along the A -> P line segment,
-    anchoring endpoints to the exact discrete sensor pixels of A and P for full consistency.
-    Returns (vals_c, min_info, min_idx, max_info, max_idx) or None.
-    """
     if anchor_sensor_pt is None or hover_heatmap_pos is None:
         return None
     hx, hy = hover_heatmap_pos
@@ -1274,14 +1670,10 @@ def save_snapshot(
     temp_matrix: np.ndarray,
     visual_image: np.ndarray,
     clean_image: np.ndarray = None,
+    sr_matrix: np.ndarray = None,
     export_csv: bool = True,
     metadata: dict = None,
 ):
-    """
-    Saves a snapshot session into its own folder named 'Snapshot_YYYY_MM_DD_hhmmss'
-    inside `outdir`. Contains the temperature matrix (.npy, optional .csv,
-    optional .json metadata) and PNG(s).
-    """
     try:
         os.makedirs(outdir, exist_ok=True)
         stamp_folder = time.strftime("%Y_%m_%d_%H%M%S")
@@ -1289,7 +1681,6 @@ def save_snapshot(
         suffix = ""
         idx = 0
 
-        # Atomically create unique subfolder Snapshot_YYYY_MM_DD_hhmmss
         while True:
             folder_name = f"Snapshot_{stamp_folder}{suffix}"
             target_dir = os.path.join(outdir, folder_name)
@@ -1307,6 +1698,9 @@ def save_snapshot(
         meta_path = os.path.join(target_dir, f"{file_prefix}.json")
 
         np.save(npy_path, temp_matrix.astype(np.float32))
+        if sr_matrix is not None:
+            sr_path = os.path.join(target_dir, f"{file_prefix}_sr2x.npy")
+            np.save(sr_path, sr_matrix.astype(np.float32))
         if export_csv:
             np.savetxt(csv_path, temp_matrix.astype(np.float32), fmt="%.2f", delimiter=",")
         if metadata is not None:
@@ -1324,7 +1718,7 @@ def save_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# STAGE 6: VISUALIZATION, ISOTHERM, LINE PROFILE, HUD PANEL & COLORBAR
+# STAGE 6: VISUALIZATION, DDE/PHE, ISOTHERM, LINE PROFILE, HUD PANEL & COLORBAR
 # ---------------------------------------------------------------------------
 def apply_contrast_gamma_f32(norm_f32: np.ndarray, contrast: float, gamma: float = 1.0) -> np.ndarray:
     out = norm_f32
@@ -1348,6 +1742,89 @@ def temp_to_norm_f32(
     return apply_contrast_gamma_f32(norm, contrast, gamma)
 
 
+def fast_guided_filter_self(src: np.ndarray, radius: int, eps: float) -> np.ndarray:
+    """Self-guided edge-preserving smoothing via O(N) OpenCV boxFilter (no contrib needed)."""
+    k = max(3, int(radius) * 2 + 1)
+    mean_i = cv2.boxFilter(src, -1, (k, k), borderType=cv2.BORDER_REFLECT_101)
+    mean_ii = cv2.boxFilter(src * src, -1, (k, k), borderType=cv2.BORDER_REFLECT_101)
+    var_i = np.maximum(0.0, mean_ii - mean_i * mean_i)
+    a = var_i / (var_i + float(eps))
+    b = (1.0 - a) * mean_i
+    mean_a = cv2.boxFilter(a, -1, (k, k), borderType=cv2.BORDER_REFLECT_101)
+    mean_b = cv2.boxFilter(b, -1, (k, k), borderType=cv2.BORDER_REFLECT_101)
+    return (mean_a * src + mean_b).astype(np.float32)
+
+
+def plateau_histogram_equalize_f32(
+    base_lin: np.ndarray,
+    plateau_ratio: float = 0.02,
+    bins: int = 256,
+) -> np.ndarray:
+    """
+    FLIR-style Plateau Histogram Equalization on normalized [0, 1] base layer.
+    Caps populated histogram bins so large flat backgrounds do not starve faint details.
+    """
+    clipped = np.clip(base_lin, 0.0, 1.0)
+    hist, _ = np.histogram(clipped, bins=bins, range=(0.0, 1.0))
+    cap = max(1.0, float(plateau_ratio) * float(clipped.size))
+    hist_capped = np.minimum(hist.astype(np.float64), cap)
+    total = float(np.sum(hist_capped))
+    if total <= 1e-6:
+        return clipped
+
+    cdf = np.cumsum(hist_capped) / total
+    cdf = np.concatenate(([0.0], cdf))
+    scaled = clipped * float(bins)
+    idx0 = np.clip(np.floor(scaled).astype(np.int32), 0, bins - 1)
+    frac = scaled - idx0
+    eq = cdf[idx0] * (1.0 - frac) + cdf[idx0 + 1] * frac
+    return np.clip(eq.astype(np.float32), 0.0, 1.0)
+
+
+def apply_dde_and_tone_map(
+    visual_temp: np.ndarray,
+    t_min_int: int,
+    t_max_int: int,
+    contrast: float,
+    gamma: float,
+    dde_mode: str,
+    dde_strength: float,
+    noise_sigma: float,
+    hr_factor: float = 1.0,
+) -> np.ndarray:
+    """
+    Visual-only FLIR DDE (Guided-Filter Base/Detail split with noise-adaptive soft coring)
+    plus optional Plateau Histogram Equalization (PHE) on the base layer.
+    """
+    if dde_mode == "off":
+        return temp_to_norm_f32(visual_temp, t_min_int, t_max_int, contrast=contrast, gamma=gamma)
+
+    src = visual_temp.astype(np.float32, copy=False)
+    span = float(max(1, t_max_int - t_min_int))
+    radius = max(3, int(round(6.0 * float(hr_factor))))
+    eps = (max(0.30, 0.08 * span)) ** 2
+
+    base = fast_guided_filter_self(src, radius=radius, eps=eps)
+    detail = src - base
+
+    # Smooth noise-coring shrinkage calibrated to current temporal/spatial noise floor
+    thresh = max(0.015, 1.15 * float(noise_sigma))
+    d2 = detail * detail
+    detail_clean = detail * (d2 / (d2 + thresh * thresh + 1e-12))
+
+    base_lin = np.clip((base - float(t_min_int)) / span, 0.0, 1.0)
+    if dde_mode == "dde_phe":
+        base_phe = plateau_histogram_equalize_f32(base_lin, plateau_ratio=0.02, bins=256)
+        base_norm = 0.65 * base_phe + 0.35 * base_lin
+    else:
+        base_norm = base_lin
+
+    # Scale detail relative to an effective local contrast window so subtle gradients remain crisp
+    detail_scale = max(1.5, min(span, 12.0))
+    norm = np.clip(base_norm + float(dde_strength) * (detail_clean / detail_scale), 0.0, 1.0)
+    return apply_contrast_gamma_f32(norm, contrast=contrast, gamma=gamma)
+
+
 def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
     name, cmap_code, invert_rgb = COLORMAPS[colormap_idx % len(COLORMAPS)]
     colored = cv2.applyColorMap(gray_u8, cmap_code)
@@ -1357,7 +1834,7 @@ def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
 
 
 def render_thermal_visual(
-    temp_frame: np.ndarray,
+    visual_temp: np.ndarray,
     t_min_int: int,
     t_max_int: int,
     contrast: float,
@@ -1366,19 +1843,32 @@ def render_thermal_visual(
     out_h: int,
     blur_level: float,
     colormap_idx: int,
+    dde_mode: str = "off",
+    dde_strength: float = 1.25,
+    noise_sigma: float = 0.04,
+    hr_factor: float = 1.0,
+    deconv_active: bool = False,
 ):
-    """
-    Normalizes and scales in float32 before 8-bit quantization to prevent cubic banding,
-    and applies smooth Gaussian blur (0.0..2.0 step 0.5) scaled proportionally to output resolution.
-    """
-    cur_h = temp_frame.shape[0]
-    norm_f32 = temp_to_norm_f32(temp_frame, t_min_int, t_max_int, contrast=contrast, gamma=gamma)
-    norm_scaled = cv2.resize(norm_f32, (int(out_w), int(out_h)), interpolation=cv2.INTER_CUBIC)
+    cur_h = visual_temp.shape[0]
+    norm_f32 = apply_dde_and_tone_map(
+        visual_temp,
+        t_min_int=t_min_int,
+        t_max_int=t_max_int,
+        contrast=contrast,
+        gamma=gamma,
+        dde_mode=dde_mode,
+        dde_strength=dde_strength,
+        noise_sigma=noise_sigma,
+        hr_factor=hr_factor,
+    )
+
+    interp = cv2.INTER_LANCZOS4 if (dde_mode != "off" or deconv_active or hr_factor > 1.1) else cv2.INTER_CUBIC
+    norm_scaled = cv2.resize(norm_f32, (int(out_w), int(out_h)), interpolation=interp)
     norm_scaled = np.clip(norm_scaled, 0.0, 1.0)
 
     blur_val = clamp_blur_level(blur_level)
     if blur_val > 0.0:
-        scale_ratio = float(out_h) / float(max(1, cur_h))
+        scale_ratio = float(out_h) / float(max(1, cur_h)) * float(hr_factor)
         sigma = blur_val * scale_ratio * 0.5
         norm_scaled = cv2.GaussianBlur(norm_scaled, (0, 0), sigmaX=sigma, sigmaY=sigma)
         norm_scaled = np.clip(norm_scaled, 0.0, 1.0)
@@ -1394,11 +1884,6 @@ def apply_isotherm_overlay(
     iso_temp: float,
     iso_band: float,
 ):
-    """
-    Highlights pixels matching the isotherm condition with translucent fill + crisp edge contour.
-    Uses INTER_LINEAR to avoid cubic ringing along sharp thermal edges.
-    Returns (heatmap, coverage_percent).
-    """
     if iso_mode == "off" or iso_temp is None:
         return heatmap, 0.0
 
@@ -1423,7 +1908,7 @@ def apply_isotherm_overlay(
     eroded = cv2.erode(mask_u8, kernel, iterations=1)
     edge = (mask_u8 > 0) & (eroded == 0)
 
-    fill_color = np.array([70.0, 235.0, 90.0], dtype=np.float32)  # Vivid lime-green (BGR)
+    fill_color = np.array([70.0, 235.0, 90.0], dtype=np.float32)
     masked_px = heatmap[mask].astype(np.float32)
     heatmap[mask] = np.clip(masked_px * 0.58 + fill_color * 0.42, 0, 255).astype(np.uint8)
     heatmap[edge] = (150, 255, 170)
@@ -1438,7 +1923,6 @@ def draw_line_profile_overlay(
     use_kelvin: bool,
     hover_hm_pos,
 ):
-    """Draws A->P temperature profile chart and marks both min and max points on the chart and line."""
     if profile_result is None:
         return
     profile_vals_c, min_info, min_idx, max_info, max_idx = profile_result
@@ -1447,7 +1931,6 @@ def draw_line_profile_overlay(
 
     out_h, out_w = heatmap.shape[:2]
 
-    # Draw min (blue) and max (orange-red) dots directly along the A->P line on the thermal image
     min_sx, min_sy, _ = min_info
     mn_px = int(round((min_sx + 0.5) * float(out_w) / float(sensor_w)))
     mn_py = int(round((min_sy + 0.5) * float(out_h) / float(sensor_h)))
@@ -1508,7 +1991,6 @@ def draw_line_profile_overlay(
     pts = np.stack([np.round(xs), np.round(ys)], axis=1).astype(np.int32).reshape((-1, 1, 2))
     cv2.polylines(heatmap, [pts], False, (0, 235, 255), 1, cv2.LINE_AA)
 
-    # Mark min (blue) and max (orange-red) points on the graph polyline
     mn_gx = int(round(xs[min_idx]))
     mn_gy = int(round(ys[min_idx]))
     cv2.circle(heatmap, (mn_gx, mn_gy), 3, (255, 160, 40), -1)
@@ -1568,7 +2050,6 @@ def draw_label_near_point(
     dx: int = 12,
     dy: int = -10,
 ):
-    """Places outlined label near (px, py) and flips side when close to frame borders."""
     (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale_font, 1)
     if px + dx + tw < out_w - 4:
         tx = px + dx
@@ -1617,13 +2098,6 @@ def render_status_bar(
     record_elapsed: str = "00:00:00",
     show_rec_badge: bool = False,
 ) -> np.ndarray:
-    """
-    Renders a constant-height dark bottom status strip:
-      - Left  : (alert / ALARM / REC / PAUSED / FFC), AVG, MIN, MAX, CTR, CUR, ISO
-      - Right : A, dT, A->P (min/avg/max), ROI (min/avg/max)
-    On narrow windows (e.g. 2X without HUD), prioritizes primary temperatures on the left
-    and active measurements on the right over inactive N/A placeholders.
-    """
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.42
     thickness = 1
@@ -1691,7 +2165,6 @@ def render_status_bar(
     if alert_text:
         left_items = [(alert_text, (80, 80, 255))] + left_items
 
-    # Track whether each right item is active vs inactive N/A placeholder
     right_specs = [
         (pt_a_str, (0, 220, 255) if point_a_temp is not None else (170, 170, 170), point_a_temp is not None),
         (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170), delta_temp is not None),
@@ -1748,7 +2221,6 @@ def render_status_bar(
         cv2.putText(bar, txt, (x_cursor, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
         x_cursor += tw + gap
 
-    # Fill any remaining right-side space with inactive N/A items only if they fit comfortably
     if len(selected_right) < len(right_specs):
         min_extra_x = max(x_cursor, pad_x)
         extra_rx = (placed_right[-1][0] - gap) if placed_right else (int(width) - pad_x)
@@ -1808,11 +2280,9 @@ def render_colorbar_panel(
     iso_mode: str = "off",
     iso_temp: float = None,
     iso_band: float = 1.0,
+    phe_active: bool = False,
     lut_cache: ColorbarLutCache = None,
 ) -> np.ndarray:
-    """
-    Renders a vertical temperature scale synchronized with contrast, gamma, colormap, isotherm, and units.
-    """
     bar_x0 = COLORBAR_BAR_X0
     bar_w = COLORBAR_BAR_W
     panel_w = COLORBAR_PANEL_W
@@ -1863,6 +2333,8 @@ def render_colorbar_panel(
 
     if locked:
         cv2.putText(panel, "LOCK", (bar_x0 - 6, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 180, 255), 1, cv2.LINE_AA)
+    elif phe_active:
+        cv2.putText(panel, "PHE", (bar_x0 - 3, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (80, 255, 160), 1, cv2.LINE_AA)
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.42
@@ -1917,13 +2389,9 @@ def compute_hud_layout(
     max_path_lines: int = 4,
     compact: bool = False,
 ) -> dict:
-    """
-    Computes constant, scale-invariant left HUD dimensions (width, minimum required height,
-    Unicode wrapped path lines, and font/line metrics) so the left panel never shrinks or clips vertically.
-    """
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
-    font_scale = 0.40  # 0.8x of legacy 0.50
+    font_scale = 0.40
     hdr_scale = 0.35
 
     pad_x = 10
@@ -1978,7 +2446,7 @@ def compute_hud_layout(
     wrapped_paths = []
     paths_total_h = 0
     if path_items:
-        paths_total_h += 4  # gap above path cards inside SYSTEM
+        paths_total_h += 4
         for key, label, full_path, dimmed in path_items:
             lines = wrap_path_lines(full_path, path_max_text_w, path_qfont, max_lines=max_path_lines)
             wrapped_paths.append(
@@ -2032,10 +2500,6 @@ def render_hud_panel(
     hovered_copy_key: str = None,
     copied_flash_key: str = None,
 ):
-    """
-    Renders the fixed-font, fixed-width left HUD panel inside `height` (>= hud_layout['min_h']).
-    Returns (panel_bgr, copy_hitboxes) where copy_hitboxes maps key -> (QRect, full_path).
-    """
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     panel_w = hud_layout["panel_w"]
@@ -2166,12 +2630,6 @@ def render_hud_panel(
 
 
 class DarkCanvasWidget(QtWidgets.QWidget):
-    """
-    Custom canvas widget supporting crisp 1:1 rendering during windowed mode / mouse drag,
-    aspect-ratio-preserving fullscreen scaling, leaveEvent cleanup, CrossCursor over heatmap,
-    and clickable HUD path copy cards.
-    """
-
     mouse_moved = QtCore.Signal(int, int)
     mouse_left = QtCore.Signal()
     anchor_set = QtCore.Signal(int, int)
@@ -2408,8 +2866,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.iso_temp = round(float(cfg["iso_temp"]), 1) if cfg["iso_temp"] is not None else None
         self.iso_band = max(0.2, min(25.0, round(float(cfg["iso_band"]), 1)))
         self.iso_alarm_enabled = bool(cfg["iso_alarm"])
+
         self.bilateral_enabled = bool(cfg["bilateral_enabled"])
-        self.bilateral_temp_sigma = max(0.1, float(cfg["bilateral_temp_sigma"]))
+        self.bilateral_temp_sigma = max(0.05, float(cfg["bilateral_temp_sigma"]))
+        self.destripe_enabled = bool(cfg["destripe_enabled"])
+        self.dde_mode = cfg["dde_mode"] if cfg["dde_mode"] in DDE_MODES else "dde"
+        self.dde_strength = max(0.5, min(3.0, round(float(cfg["dde_strength"]) * 4.0) / 4.0))
+        self.deconv_strength = max(0.0, min(1.0, round(float(cfg["deconv_strength"]), 2)))
+        self.mfsr_enabled = bool(cfg["mfsr_enabled"])
+
         self.colorbar_enabled = bool(cfg["colorbar_enabled"])
         self.hud = bool(cfg["hud"])
 
@@ -2450,25 +2915,31 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._last_max_state = None
         self._last_min_state = None
         self._last_metrics = None
+        self.last_raw_sensor_temp = None
         self.last_raw_oriented_temp = None
+        self.last_pretemp_oriented_temp = None
         self.last_processed_temp = None
+        self.last_sr_temp = None
         self.last_display_img = None
         self.last_clean_img = None
 
         self._programmatic_resize = False
         self._expected_size = None
 
+        nuc_path = None if args.no_profile else derive_nuc_path(profile_path)
+        self.user_nuc = UserNucCalibrator(nuc_path=nuc_path, enabled=bool(cfg["nuc_enabled"]))
+        self.super_res = SuperResAccumulator()
+        self.wiener_deconv = WienerDeconvCache()
+
         self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
         self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
         self.scale_bounds = ScaleBoundsController(confirm_frames=25, fast_confirm_frames=4, fast_jump_c=5)
-        self.temp_filter = TemporalTempFilter(num_frames=self.temp_frames, alpha_fast=0.85, delta_thresh=2.5)
+        self.temp_filter = TemporalTempFilter(num_frames=self.temp_frames, alpha_fast=0.85, delta_thresh=2.0)
         self.colorbar_cache = ColorbarLutCache()
 
-        # Initial scale must exist before building HUD sections
         self._desired_scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
         self.scale = self._desired_scale
 
-        # Precompute fixed HUD dimensions & minimum required height (fitting screen height on 720p/768p)
         sample_sections = self._build_hud_sections(auto_thr=1.0, iso_pct=0.0, cmap_name="JET")
         cfg_label = "CONFIG (OFF)" if self.args.no_profile else "CONFIG PATH"
         path_items = [
@@ -2511,12 +2982,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.worker.status_changed.connect(self.on_camera_status)
         self.worker.start()
 
-        # Offline status refresh timer (only draws placeholder when camera is offline)
         self.offline_timer = QtCore.QTimer(self)
         self.offline_timer.timeout.connect(self._render_offline_if_needed)
         self.offline_timer.start(250)
 
         self._apply_window_constraints(center=True)
+
+    def focusNextPrevChild(self, _next: bool) -> bool:
+        # Keep Tab / Shift+Tab bound to MFSR toggle instead of Qt focus traversal
+        return False
 
     def _current_sensor_dims(self):
         if self.rotation_deg in (90, 270):
@@ -2711,6 +3185,12 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             "temp_frames": int(self.temp_frames),
             "bilateral_enabled": bool(self.bilateral_enabled),
             "bilateral_temp_sigma": float(self.bilateral_temp_sigma),
+            "destripe_enabled": bool(self.destripe_enabled),
+            "nuc_enabled": bool(self.user_nuc.enabled),
+            "dde_mode": str(self.dde_mode),
+            "dde_strength": float(self.dde_strength),
+            "deconv_strength": float(self.deconv_strength),
+            "mfsr_enabled": bool(self.mfsr_enabled),
             "colorbar_enabled": bool(self.colorbar_enabled),
             "hud": bool(self.hud),
             "markers_enabled": bool(self.markers_enabled),
@@ -2728,6 +3208,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
     def _active_alert(self, stream_frozen: bool = False):
         if not self.camera_online:
             return self.camera_status_msg
+        if self.user_nuc.capturing:
+            return f"NUC CAPTURING {self.user_nuc.progress_str} (KEEP UNIFORM!)"
         if stream_frozen:
             return "STREAM FROZEN"
         if self.alert_msg and time.monotonic() < self.alert_until:
@@ -2925,25 +3407,47 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         else:
             self._rerender_cached_temp()
 
-    def _process_raw_oriented_frame(self, raw_oriented: np.ndarray, update_temporal: bool) -> np.ndarray:
-        emiss_temp_frame = apply_emissivity_correction(raw_oriented, self.emissivity, self.t_refl)
+    def _prepare_pretemporal_oriented_frame(self, raw_sensor_temp: np.ndarray) -> np.ndarray:
+        """
+        Sensor-native 1-pt NUC -> Wavelet-FFT destriping -> orientation -> emissivity -> cal_offset.
+        Returns clean radiometric temperature matrix prior to temporal/MFSR accumulation.
+        """
+        clean_sensor = self.user_nuc.apply(raw_sensor_temp)
+        if self.destripe_enabled:
+            clean_sensor = apply_wavelet_fft_destripe(clean_sensor)
+        oriented = apply_orientation(clean_sensor, self.rotation_deg, self.flip_h, self.flip_v)
+        self.last_raw_oriented_temp = oriented
+        emiss_temp = apply_emissivity_correction(oriented, self.emissivity, self.t_refl)
         if abs(self.cal_offset) > 1e-6:
-            emiss_temp_frame = emiss_temp_frame + np.float32(self.cal_offset)
+            emiss_temp = emiss_temp + np.float32(self.cal_offset)
+        self.last_pretemp_oriented_temp = emiss_temp
+        return emiss_temp
+
+    def _process_raw_sensor_frame(self, raw_sensor_temp: np.ndarray, update_temporal: bool) -> np.ndarray:
+        pretemp = self._prepare_pretemporal_oriented_frame(raw_sensor_temp)
+        raw_noise = estimate_noise_sigma(pretemp)
 
         if update_temporal:
-            tempnr_frame = self.temp_filter.update(emiss_temp_frame)
+            metrology_temp = self.temp_filter.update(pretemp, noise_sigma=raw_noise)
         else:
-            tempnr_frame = emiss_temp_frame
+            metrology_temp = pretemp
 
-        if self.bilateral_enabled:
-            return apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=self.bilateral_temp_sigma)
-        return tempnr_frame
+        if self.mfsr_enabled:
+            if update_temporal:
+                self.last_sr_temp = self.super_res.update(pretemp, noise_sigma=raw_noise)
+            elif self.last_sr_temp is None or self.last_sr_temp.shape != (pretemp.shape[0] * 2, pretemp.shape[1] * 2):
+                self.last_sr_temp = self.super_res.update(pretemp, noise_sigma=raw_noise)
+        else:
+            self.last_sr_temp = None
+
+        return metrology_temp
 
     def _recompute_cached_processed_temp(self):
-        if self.last_raw_oriented_temp is None:
+        if self.last_raw_sensor_temp is None:
             self._rerender_cached_temp()
             return
-        self.last_processed_temp = self._process_raw_oriented_frame(self.last_raw_oriented_temp, update_temporal=False)
+        self.super_res.reset()
+        self.last_processed_temp = self._process_raw_sensor_frame(self.last_raw_sensor_temp, update_temporal=False)
         ffc_active = (not self.paused) and (2 <= self._frozen_frame_count <= 60)
         stream_frozen = (not self.paused) and (self._frozen_frame_count > 60)
         self._render_from_processed_temp(
@@ -2955,10 +3459,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         )
 
     def _apply_screen_orientation_op(self, op: str):
-        """
-        Applies screen-space rotation (-90/+90/180) or mirror (H/V) seamlessly for both
-        live and paused streams, transforming cached buffers, Anchor A, ROI, and fitting window aspect.
-        """
         is_90 = op in ("rot90", "rot270")
         if is_90 and self.recording:
             self._set_alert("STOP REC TO ROTATE 90 DEG", 2.0)
@@ -2979,8 +3479,12 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.flip_v = not self.flip_v
 
         self.last_raw_oriented_temp = transform_matrix_screen(self.last_raw_oriented_temp, op)
+        self.last_pretemp_oriented_temp = transform_matrix_screen(self.last_pretemp_oriented_temp, op)
         self.temp_filter.state = transform_matrix_screen(self.temp_filter.state, op)
         self.last_processed_temp = transform_matrix_screen(self.last_processed_temp, op)
+        self.last_sr_temp = transform_matrix_screen(self.last_sr_temp, op)
+        self.super_res.reset()
+
         self.anchor_sensor_pt = transform_point_screen(self.anchor_sensor_pt, cur_w, cur_h, op)
         self.roi_sensor_rect = transform_rect_screen(self.roi_sensor_rect, cur_w, cur_h, op)
         self._roi_drag_start = None
@@ -3019,6 +3523,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if abs(actual_delta) > 1e-6:
             self.cal_offset = new_cal
             self.temp_filter.shift_state(actual_delta)
+            self.super_res.reset()
             if self.iso_temp is not None:
                 self.iso_temp = round(self.iso_temp + actual_delta, 1)
             self.max_tracker.reset()
@@ -3026,7 +3531,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
             self._last_max_state = None
             self._last_min_state = None
-            if self._is_cached_display_mode() and self.last_raw_oriented_temp is not None:
+            if self._is_cached_display_mode() and self.last_raw_sensor_temp is not None:
                 self._recompute_cached_processed_temp()
                 return True
         return False
@@ -3067,6 +3572,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             "t_refl_c": float(self.t_refl),
             "cal_offset_c": float(self.cal_offset),
             "gain_mode": self.hw_bridge.gain_label(),
+            "user_nuc_active": bool(self.user_nuc.enabled and self.user_nuc.has_map),
+            "destripe_enabled": bool(self.destripe_enabled),
+            "dde_mode": str(self.dde_mode),
+            "dde_strength": float(self.dde_strength),
+            "deconv_strength": float(self.deconv_strength),
+            "mfsr_enabled": bool(self.mfsr_enabled),
+            "mfsr_frames": int(self.super_res.frame_count) if self.mfsr_enabled else 0,
             "scale_bounds_c": [self.scale_bounds.t_min_int, self.scale_bounds.t_max_int],
             "scale_locked": bool(self.scale_bounds.locked),
             "iso_mode": str(self.iso_mode),
@@ -3155,6 +3667,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "EMISS_UP":
             self.emissivity = min(1.00, round(self.emissivity + 0.01, 2))
             self.temp_filter.reset()
+            self.super_res.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
@@ -3166,6 +3679,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "EMISS_DOWN":
             self.emissivity = max(0.10, round(self.emissivity - 0.01, 2))
             self.temp_filter.reset()
+            self.super_res.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
@@ -3178,6 +3692,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.t_refl = min(200.0, round(self.t_refl + 1.0, 1))
             if self.emissivity < 0.999:
                 self.temp_filter.reset()
+                self.super_res.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3190,6 +3705,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.t_refl = max(-40.0, round(self.t_refl - 1.0, 1))
             if self.emissivity < 0.999:
                 self.temp_filter.reset()
+                self.super_res.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3229,11 +3745,67 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self._set_alert(msg, 3.0)
             if ok:
                 self.temp_filter.reset()
+                self.super_res.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
                 self._last_max_state = None
                 self._last_min_state = None
+        elif action == "NUC_ACTION":
+            force_recap = bool(event.modifiers() & KM.ShiftModifier)
+            if force_recap or not self.user_nuc.has_map:
+                if self.paused or not self.camera_online:
+                    self._set_alert("RESUME LIVE STREAM TO CAPTURE NUC", 2.5)
+                else:
+                    self.user_nuc.start_capture()
+                    self._set_alert("NUC CAPTURING 32F (COVER LENS)", 3.0)
+            else:
+                self.user_nuc.enabled = not self.user_nuc.enabled
+                self.temp_filter.reset()
+                self.super_res.reset()
+                self.max_tracker.reset()
+                self.min_tracker.reset()
+                self.scale_bounds.reset()
+                self._last_max_state = None
+                self._last_min_state = None
+                self._set_alert(f"USER NUC: {'ON' if self.user_nuc.enabled else 'OFF'}", 2.0)
+                if self._is_cached_display_mode():
+                    self._recompute_cached_processed_temp()
+                    return
+        elif action == "DESTRIPE":
+            self.destripe_enabled = not self.destripe_enabled
+            self.temp_filter.reset()
+            self.super_res.reset()
+            self._set_alert(f"DESTRIPE (W-FFT): {'ON' if self.destripe_enabled else 'OFF'}", 2.0)
+            if self._is_cached_display_mode():
+                self._recompute_cached_processed_temp()
+                return
+        elif action == "DDE_MODE":
+            next_idx = (DDE_MODES.index(self.dde_mode) + 1) % len(DDE_MODES)
+            self.dde_mode = DDE_MODES[next_idx]
+            lbl = {"off": "OFF", "dde": "DDE", "dde_phe": "DDE + PHE"}[self.dde_mode]
+            self._set_alert(f"DETAIL MODE: {lbl}", 2.0)
+        elif action == "DDE_UP":
+            self.dde_strength = min(3.0, round((self.dde_strength + 0.25) * 4.0) / 4.0)
+            if self.dde_mode == "off":
+                self.dde_mode = "dde"
+            self._set_alert(f"DDE STRENGTH: {self.dde_strength:.2f}", 2.0)
+        elif action == "DDE_DOWN":
+            self.dde_strength = max(0.5, round((self.dde_strength - 0.25) * 4.0) / 4.0)
+            self._set_alert(f"DDE STRENGTH: {self.dde_strength:.2f}", 2.0)
+        elif action == "DECONV_STEP":
+            self.deconv_strength = step_deconv_level(self.deconv_strength)
+            msg = "OFF" if self.deconv_strength <= 1e-4 else f"{self.deconv_strength:.1f}"
+            self._set_alert(f"PSF DECONV: {msg}", 2.0)
+        elif action == "MFSR_TOGGLE":
+            self.mfsr_enabled = not self.mfsr_enabled
+            self.super_res.reset()
+            if self.mfsr_enabled and self.last_pretemp_oriented_temp is not None:
+                rn = estimate_noise_sigma(self.last_pretemp_oriented_temp)
+                self.last_sr_temp = self.super_res.update(self.last_pretemp_oriented_temp, noise_sigma=rn)
+            else:
+                self.last_sr_temp = None
+            self._set_alert(f"2X SUPER-RES (MFSR): {'ON' if self.mfsr_enabled else 'OFF'}", 2.0)
         elif action == "ISO_MODE":
             next_idx = (ISOTHERM_MODES.index(self.iso_mode) + 1) % len(ISOTHERM_MODES)
             self.iso_mode = ISOTHERM_MODES[next_idx]
@@ -3255,14 +3827,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.iso_alarm_enabled = not self.iso_alarm_enabled
         elif action == "BILATERAL":
             self.bilateral_enabled = not self.bilateral_enabled
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
-            self._last_max_state = None
-            self._last_min_state = None
-            if self._is_cached_display_mode():
-                self._recompute_cached_processed_temp()
-                return
+            self._set_alert(f"BILATERAL (VIS): {'ON' if self.bilateral_enabled else 'OFF'}", 2.0)
         elif action == "SCALE_LOCK":
             self.scale_bounds.set_locked(not self.scale_bounds.locked)
         elif action == "FULL_VIEW":
@@ -3296,12 +3861,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "SNAPSHOT":
             if self.last_processed_temp is not None and self.last_display_img is not None:
                 clean = self.last_clean_img if self.args.clean_snap else None
+                sr_mat = self.last_sr_temp if self.mfsr_enabled else None
                 meta = None if self.args.no_meta else self._build_snapshot_metadata()
                 ok, snap_res = save_snapshot(
                     self.save_dir,
                     self.last_processed_temp,
                     self.last_display_img,
                     clean_image=clean,
+                    sr_matrix=sr_mat,
                     export_csv=not self.args.no_csv,
                     metadata=meta,
                 )
@@ -3388,6 +3955,27 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             tempnr_val = f"{self.temp_frames}F ({self.temp_frames / FPS:.2f}S)"
             tempnr_col = (80, 255, 160)
 
+        nuc_str = self.user_nuc.progress_str
+        if self.user_nuc.capturing:
+            nuc_col = (0, 220, 255)
+        elif self.user_nuc.has_map and self.user_nuc.enabled:
+            nuc_col = (80, 255, 160)
+        else:
+            nuc_col = (165, 165, 175)
+
+        if self.dde_mode == "off":
+            dde_val, dde_col = "OFF", (165, 165, 175)
+        elif self.dde_mode == "dde":
+            dde_val, dde_col = f"DDE ({self.dde_strength:.2f})", (80, 255, 160)
+        else:
+            dde_val, dde_col = f"DDE+PHE ({self.dde_strength:.2f})", (0, 230, 255)
+
+        deconv_val = "OFF" if self.deconv_strength <= 1e-4 else f"ON ({self.deconv_strength:.1f})"
+        deconv_col = (165, 165, 175) if self.deconv_strength <= 1e-4 else (80, 255, 160)
+
+        mfsr_val = f"2X ({self.super_res.frame_count}F)" if self.mfsr_enabled else "OFF"
+        mfsr_col = (0, 230, 255) if self.mfsr_enabled else (165, 165, 175)
+
         cal_col = (80, 255, 160) if abs(self.cal_offset) > 1e-6 else (0, 255, 255)
         t_refl_str = format_temp_01(self.t_refl, self.use_kelvin)
         cal_str = format_delta_01(self.cal_offset, signed=True)
@@ -3439,6 +4027,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     ("EMISSIVITY", f"{self.emissivity:.2f}", "E-Q", (80, 255, 160) if self.emissivity < 0.999 else (0, 255, 255)),
                     ("T_REFL", f"{t_refl_str} {u}", "3-4", (0, 255, 255) if abs(self.t_refl - 25.0) < 1e-6 else (80, 255, 160)),
                     ("CALIBRATION", f"{cal_str} {u}", "UP-DN", cal_col),
+                    ("USER NUC", nuc_str, "K/SHF+K", nuc_col),
                     ("UNITS", units_val, "U", units_col),
                     ("GAIN MODE", gain_val, "X", gain_col),
                 ],
@@ -3455,12 +4044,16 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 "DENOISE",
                 [
                     ("TEMPNR", tempnr_val, "T-Y", tempnr_col),
-                    ("BILATERAL", "ON" if self.bilateral_enabled else "OFF", "B", (80, 255, 160) if self.bilateral_enabled else (165, 165, 175)),
+                    ("DESTRIPE", "ON" if self.destripe_enabled else "OFF", ";", (80, 255, 160) if self.destripe_enabled else (165, 165, 175)),
+                    ("BILATERAL", "ON (VIS)" if self.bilateral_enabled else "OFF", "B", (80, 255, 160) if self.bilateral_enabled else (165, 165, 175)),
                 ],
             ),
             (
                 "DISPLAY",
                 [
+                    ("DETAIL", dde_val, "G/,-.", dde_col),
+                    ("DECONV", deconv_val, "'", deconv_col),
+                    ("SUPER RES", mfsr_val, "TAB", mfsr_col),
                     ("COLORMAP", cmap_name.upper(), "M", (0, 255, 255)),
                     ("CONTRAST", f"{self.alpha:.1f}", "F-V", (0, 255, 255)),
                     ("GAMMA", f"{self.gamma:.1f}", "1-2", (80, 255, 160) if abs(self.gamma - 1.0) > 1e-6 else (0, 255, 255)),
@@ -3510,7 +4103,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         cur_h, cur_w = processed_temp_frame.shape[:2]
         out_w, out_h = self._heatmap_dims()
 
-        # Update HUD width synchronously before mapping hover_pos so there is no 1-frame lag on H toggle
         cur_hud_w = int(self.hud_layout["panel_w"]) if self.hud else 0
         self.last_hud_w = cur_hud_w
 
@@ -3572,7 +4164,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     float(np.max(p_vals)),
                 )
 
-        # Keep full floating-point precision in metadata
         self._last_metrics = {
             "avg": avg_temp,
             "min": frame_min_c,
@@ -3582,8 +4173,31 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             "roi_stats": list(roi_stats) if roi_stats is not None else None,
         }
 
+        # -------------------------------------------------------------------
+        # VISUALIZATION PIPELINE (SEPARATE FROM METROLOGY MATRIX)
+        # -------------------------------------------------------------------
+        if self.mfsr_enabled and self.last_sr_temp is not None and self.last_sr_temp.shape == (cur_h * 2, cur_w * 2):
+            vis_temp = self.last_sr_temp
+            hr_factor = 2.0
+        else:
+            vis_temp = processed_temp_frame
+            hr_factor = 1.0
+
+        eff_noise = estimate_noise_sigma(processed_temp_frame)
+
+        if self.bilateral_enabled:
+            vis_temp = apply_bilateral_3x3_temp(vis_temp, sigma_temp=self.bilateral_temp_sigma)
+
+        if self.deconv_strength > 1e-4:
+            vis_temp = self.wiener_deconv.apply(
+                vis_temp,
+                strength=self.deconv_strength,
+                noise_sigma=eff_noise,
+                hr_factor=hr_factor,
+            )
+
         heatmap, cmap_name = render_thermal_visual(
-            processed_temp_frame,
+            vis_temp,
             t_min_int=scale_min_int,
             t_max_int=scale_max_int,
             contrast=self.alpha,
@@ -3592,6 +4206,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             out_h=out_h,
             blur_level=self.blur_level,
             colormap_idx=self.colormap_idx,
+            dde_mode=self.dde_mode,
+            dde_strength=self.dde_strength,
+            noise_sigma=eff_noise,
+            hr_factor=hr_factor,
+            deconv_active=(self.deconv_strength > 1e-4),
         )
 
         heatmap, iso_pct = apply_isotherm_overlay(
@@ -3618,7 +4237,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             py = int(round((float(row) + 0.5) * float(out_h) / float(cur_h)))
             return px, py
 
-        # Center crosshair and temperature
         cx, cy = out_w // 2, out_h // 2
         cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (255, 255, 255), 2)
         cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (255, 255, 255), 2)
@@ -3627,7 +4245,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         ctr_lbl = f"{format_temp_01(center_temp, self.use_kelvin)} {u}"
         draw_label_near_point(heatmap, ctr_lbl, cx, cy, out_w, out_h, label_font, (0, 255, 255), dx=12, dy=-12)
 
-        # Stabilized floating max / min markers (edge-safe labels)
         if self.markers_enabled:
             if max_state is not None:
                 scol, srow, smax_c = max_state
@@ -3645,7 +4262,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 smin_lbl = f"{format_temp_01(smin_c, self.use_kelvin)} {u}"
                 draw_label_near_point(heatmap, smin_lbl, lx, ly, out_w, out_h, label_font, (0, 255, 255), dx=12, dy=4)
 
-        # ROI rectangle overlay (live drag or committed)
         active_roi = self.roi_sensor_rect
         if self._roi_drag_start is not None and self._roi_drag_cur is not None:
             x0, y0 = self._roi_drag_start
@@ -3672,7 +4288,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 lbl_x = min(px0, max(4, out_w - lbl_w - 6))
                 draw_outlined_text(heatmap, roi_lbl, (lbl_x, lbl_y), label_font * 0.85, (255, 210, 120), 1)
 
-        # Pinned anchor point A (edge-safe label)
         if self.anchor_sensor_pt is not None and anchor_temp is not None:
             asx, asy = self.anchor_sensor_pt
             ax, ay = sensor_center_to_px(asx, asy)
@@ -3681,7 +4296,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             a_lbl = f"A: {format_temp_01(anchor_temp, self.use_kelvin)} {u}"
             draw_label_near_point(heatmap, a_lbl, ax, ay, out_w, out_h, label_font * 0.92, (0, 220, 255), dx=12, dy=8)
 
-        # Cursor probe P and Delta-T line (in heatmap coordinates)
         if hover_hm_pos is not None and probe_temp is not None:
             hx, hy = hover_hm_pos
             probe_label = f"P: {format_temp_01(probe_temp, self.use_kelvin)} {u}"
@@ -3745,6 +4359,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 iso_mode=self.iso_mode,
                 iso_temp=self.iso_temp,
                 iso_band=self.iso_band,
+                phe_active=(self.dde_mode == "dde_phe"),
                 lut_cache=self.colorbar_cache,
             )
             main_parts.append(bar_panel)
@@ -3810,9 +4425,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if self.paused and self.last_processed_temp is not None:
             return
 
-        # ===============================================================
-        # 1. RAW DATA + FFC / FREEZE DETECTION + ORIENTATION
-        # ===============================================================
         thdata = frame[SENSOR_H:]
         if self._prev_thdata is not None and np.array_equal(thdata, self._prev_thdata):
             self._frozen_frame_count += 1
@@ -3826,14 +4438,22 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if (ffc_active or stream_frozen) and self.last_processed_temp is not None:
             processed_temp_frame = self.last_processed_temp
         else:
-            raw_temp_frame = parse_raw_temp_frame(thdata)
-            raw_oriented = apply_orientation(raw_temp_frame, self.rotation_deg, self.flip_h, self.flip_v)
-            self.last_raw_oriented_temp = raw_oriented
+            raw_sensor_temp = parse_raw_temp_frame(thdata)
+            self.last_raw_sensor_temp = raw_sensor_temp
 
-            # ===========================================================
-            # 2-4. EMISSIVITY -> CALIBRATION -> TEMPNR -> BILATERAL
-            # ===========================================================
-            processed_temp_frame = self._process_raw_oriented_frame(raw_oriented, update_temporal=True)
+            if self.user_nuc.capturing:
+                done = self.user_nuc.feed_raw_frame(raw_sensor_temp)
+                if done:
+                    self.temp_filter.reset()
+                    self.super_res.reset()
+                    self.max_tracker.reset()
+                    self.min_tracker.reset()
+                    self.scale_bounds.reset()
+                    self._last_max_state = None
+                    self._last_min_state = None
+                    self._set_alert("1-PT USER NUC CALIBRATED!", 3.0)
+
+            processed_temp_frame = self._process_raw_sensor_frame(raw_sensor_temp, update_temporal=True)
             self.last_processed_temp = processed_temp_frame
 
         self._render_from_processed_temp(
