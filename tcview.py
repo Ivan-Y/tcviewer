@@ -3,7 +3,8 @@
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
 auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json),
-screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C hotkeys,
+screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C and rotation,
++/-90 & 180 deg rotation + H/V mirroring with automatic portrait/landscape window fitting,
 fixed-size left HUD sidebar, FFC shutter freeze & stream freeze detection,
 pause/freeze frame (Space), A->P line temperature profile with min/max markers
 and status bar readout, PNG+NPY+CSV+JSON snapshots, time-paced video recording,
@@ -60,6 +61,9 @@ DEFAULT_PROFILE = {
     "blur": 0.0,
     "contrast": 1.0,
     "gamma": 1.0,
+    "rotation_deg": 0,
+    "flip_h": False,
+    "flip_v": False,
     "cal_offset": 0.0,
     "use_kelvin": False,
     "emissivity": 1.0,
@@ -91,6 +95,11 @@ PHYSICAL_KEY_GROUPS = {
     "TREFL_DOWN": {ord("3"), int(QtCore.Qt.Key_3)},
     "TREFL_UP": {ord("4"), int(QtCore.Qt.Key_4)},
     "ISO_ALARM": {ord("5"), int(QtCore.Qt.Key_5)},
+    "ROTATE_CCW": {ord("6"), int(QtCore.Qt.Key_6)},
+    "ROTATE_CW": {ord("7"), int(QtCore.Qt.Key_7)},
+    "ROTATE_180": {ord("8"), int(QtCore.Qt.Key_8)},
+    "FLIP_H": {ord("9"), int(QtCore.Qt.Key_9)},
+    "FLIP_V": {ord("0"), int(QtCore.Qt.Key_0)},
     "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н")},
     "EMISS_UP": {ord("e"), ord("E"), ord("у"), ord("У")},
@@ -120,6 +129,8 @@ KEYBINDINGS_LINES = [
     "D - C   : SCALE + / - (2X..5X + CENTER WINDOW, ALSO MOUSE RESIZE / WHEEL)",
     "F - V   : CONTRAST + / - (VISUAL ONLY)",
     "1 - 2   : GAMMA - / + 0.1 (0.4..2.2, VISUAL ONLY)",
+    "6/7/8   : ROTATE -90 / +90 / 180 DEG (AUTO PORTRAIT/LANDSCAPE)",
+    "9 - 0   : MIRROR HORIZONTAL / VERTICAL",
     "T - Y   : TEMPNR FRAMES (1=OFF, 2, 3, 4..256)",
     "E - Q   : EMISSIVITY + / - (0.10..1.00)",
     "3 - 4   : REFLECTED TEMP T_REFL - / + 1 C",
@@ -223,6 +234,11 @@ def step_temporal_frames(current: int, direction: int) -> int:
 def clamp_blur_level(value: float) -> float:
     clamped = max(0.0, min(2.0, float(value)))
     return round(clamped * 2.0) / 2.0
+
+
+def normalize_rotation_deg(value: int) -> int:
+    rot = int(round(float(value) / 90.0)) * 90
+    return rot % 360
 
 
 def resolve_video_device(device_arg: str) -> str:
@@ -641,6 +657,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--blur", type=float, default=None, help="Initial visual-only blur level (0.0..2.0 step 0.5)")
     parser.add_argument("--contrast", type=float, default=None, help="Initial visual contrast alpha (0.1..3.0)")
     parser.add_argument("--gamma", type=float, default=None, help="Initial visual gamma (0.4..2.2, default 1.0)")
+    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270, -90], default=None, help="Initial image rotation in degrees")
+    parser.add_argument("--flip-h", dest="flip_h", action="store_true", default=None, help="Mirror image horizontally")
+    parser.add_argument("--flip-v", dest="flip_v", action="store_true", default=None, help="Mirror image vertically")
     parser.add_argument("--no-markers", dest="markers_enabled", action="store_false", default=None, help="Start with min/max markers hidden")
     parser.add_argument("--no-line-profile", dest="profile_enabled", action="store_false", default=None, help="Start with A->P profile hidden")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
@@ -682,6 +701,8 @@ def merge_profile_and_args(args: argparse.Namespace) -> dict:
         val = getattr(args, key, None)
         if val is not None:
             cfg[key] = val
+    if args.rotate is not None:
+        cfg["rotation_deg"] = normalize_rotation_deg(args.rotate)
     return cfg
 
 
@@ -697,7 +718,7 @@ def print_terminal_help():
 
 
 # ---------------------------------------------------------------------------
-# STAGE 1 & 2: RAW DATA DECODING, CALIBRATION OFFSET & EMISSIVITY
+# STAGE 1 & 2: RAW DATA DECODING, ORIENTATION, CALIBRATION & EMISSIVITY
 # ---------------------------------------------------------------------------
 def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
     return (raw_values / 64.0) - 273.15
@@ -709,6 +730,73 @@ def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
     hi = thdata[..., 1].astype(np.uint16)
     raw_frame = (hi << 8) | lo
     return raw_to_celsius(raw_frame.astype(np.float32))
+
+
+def apply_orientation(temp_frame: np.ndarray, rotation_deg: int, flip_h: bool, flip_v: bool) -> np.ndarray:
+    """Applies rotation (0, 90 CW, 180, 270 CW) and subsequent H/V mirror flips."""
+    out = temp_frame
+    rot = normalize_rotation_deg(rotation_deg)
+    if rot == 90:
+        out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
+    elif rot == 180:
+        out = cv2.rotate(out, cv2.ROTATE_180)
+    elif rot == 270:
+        out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    if flip_h and flip_v:
+        out = cv2.flip(out, -1)
+    elif flip_h:
+        out = cv2.flip(out, 1)
+    elif flip_v:
+        out = cv2.flip(out, 0)
+    return np.ascontiguousarray(out)
+
+
+def transform_matrix_screen(arr: np.ndarray, op: str) -> np.ndarray:
+    if arr is None:
+        return None
+    if op == "rot90":
+        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_90_CLOCKWISE))
+    if op == "rot270":
+        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_90_COUNTERCLOCKWISE))
+    if op == "rot180":
+        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_180))
+    if op == "fliph":
+        return np.ascontiguousarray(cv2.flip(arr, 1))
+    if op == "flipv":
+        return np.ascontiguousarray(cv2.flip(arr, 0))
+    return arr
+
+
+def transform_point_screen(pt, w: int, h: int, op: str):
+    if pt is None:
+        return None
+    x, y = int(pt[0]), int(pt[1])
+    if op == "rot90":
+        return (h - 1 - y, x)
+    if op == "rot270":
+        return (y, w - 1 - x)
+    if op == "rot180":
+        return (w - 1 - x, h - 1 - y)
+    if op == "fliph":
+        return (w - 1 - x, y)
+    if op == "flipv":
+        return (x, h - 1 - y)
+    return (x, y)
+
+
+def transform_rect_screen(rect, w: int, h: int, op: str):
+    if rect is None:
+        return None
+    x0, y0, x1, y1 = rect
+    p1 = transform_point_screen((x0, y0), w, h, op)
+    p2 = transform_point_screen((x1 - 1, y1 - 1), w, h, op)
+    return (
+        min(p1[0], p2[0]),
+        min(p1[1], p2[1]),
+        max(p1[0], p2[0]) + 1,
+        max(p1[1], p2[1]) + 1,
+    )
 
 
 def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_refl_c: float) -> np.ndarray:
@@ -749,17 +837,18 @@ def extract_metrics(
     min_tracker: ExtremumTracker,
     smoothed_auto_thr: float = None,
 ):
-    center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
+    cur_h, cur_w = temp_frame.shape[:2]
+    center_temp = round(float(temp_frame[cur_h // 2, cur_w // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
     temp_locate = cv2.GaussianBlur(temp_frame, (3, 3), 0)
 
     min_idx = int(np.argmin(temp_locate))
-    min_row, min_col = divmod(min_idx, SENSOR_W)
+    min_row, min_col = divmod(min_idx, cur_w)
     min_val_c = float(temp_frame[min_row, min_col])
 
     max_idx = int(np.argmax(temp_locate))
-    max_row, max_col = divmod(max_idx, SENSOR_W)
+    max_row, max_col = divmod(max_idx, cur_w)
     max_val_c = float(temp_frame[max_row, max_col])
 
     raw_thr = compute_auto_threshold(temp_frame, max_val_c, min_val_c)
@@ -782,9 +871,11 @@ def compute_point_measurements(
     out_h: int,
 ):
     """Computes anchor A, cursor P, and delta-T strictly from the processed temperature matrix."""
+    cur_h, cur_w = temp_frame.shape[:2]
     anchor_temp = None
     if anchor_sensor_pt is not None:
-        asx, asy = anchor_sensor_pt
+        asx = max(0, min(cur_w - 1, int(anchor_sensor_pt[0])))
+        asy = max(0, min(cur_h - 1, int(anchor_sensor_pt[1])))
         anchor_temp = float(temp_frame[asy, asx])
 
     probe_temp = None
@@ -792,8 +883,8 @@ def compute_point_measurements(
     if hover_heatmap_pos is not None:
         hx, hy = hover_heatmap_pos
         if 0 <= hx < out_w and 0 <= hy < out_h:
-            sx = max(0, min(SENSOR_W - 1, int(hx) * SENSOR_W // max(1, int(out_w))))
-            sy = max(0, min(SENSOR_H - 1, int(hy) * SENSOR_H // max(1, int(out_h))))
+            sx = max(0, min(cur_w - 1, int(hx) * cur_w // max(1, int(out_w))))
+            sy = max(0, min(cur_h - 1, int(hy) * cur_h // max(1, int(out_h))))
             probe_temp = float(temp_frame[sy, sx])
             if anchor_temp is not None:
                 delta_temp = probe_temp - anchor_temp
@@ -819,10 +910,11 @@ def sample_line_profile(
     if not (0 <= hx < out_w and 0 <= hy < out_h):
         return None
 
-    ax_f = float(anchor_sensor_pt[0])
-    ay_f = float(anchor_sensor_pt[1])
-    px_f = max(0.0, min(SENSOR_W - 1.0, float(hx) * float(SENSOR_W) / max(1.0, float(out_w)) - 0.5))
-    py_f = max(0.0, min(SENSOR_H - 1.0, float(hy) * float(SENSOR_H) / max(1.0, float(out_h)) - 0.5))
+    cur_h, cur_w = temp_frame.shape[:2]
+    ax_f = max(0.0, min(cur_w - 1.0, float(anchor_sensor_pt[0])))
+    ay_f = max(0.0, min(cur_h - 1.0, float(anchor_sensor_pt[1])))
+    px_f = max(0.0, min(cur_w - 1.0, float(hx) * float(cur_w) / max(1.0, float(out_w)) - 0.5))
+    py_f = max(0.0, min(cur_h - 1.0, float(hy) * float(cur_h) / max(1.0, float(out_h)) - 0.5))
 
     if math.hypot(px_f - ax_f, py_f - ay_f) < 1.5:
         return None
@@ -831,10 +923,10 @@ def sample_line_profile(
     xs = ax_f + (px_f - ax_f) * ts
     ys = ay_f + (py_f - ay_f) * ts
 
-    x0 = np.clip(np.floor(xs).astype(np.int32), 0, SENSOR_W - 1)
-    y0 = np.clip(np.floor(ys).astype(np.int32), 0, SENSOR_H - 1)
-    x1 = np.minimum(x0 + 1, SENSOR_W - 1)
-    y1 = np.minimum(y0 + 1, SENSOR_H - 1)
+    x0 = np.clip(np.floor(xs).astype(np.int32), 0, cur_w - 1)
+    y0 = np.clip(np.floor(ys).astype(np.int32), 0, cur_h - 1)
+    x1 = np.minimum(x0 + 1, cur_w - 1)
+    y1 = np.minimum(y0 + 1, cur_h - 1)
     wx = xs - x0
     wy = ys - y0
 
@@ -855,11 +947,12 @@ def sample_line_profile(
 def compute_roi_measurements(temp_frame: np.ndarray, roi_sensor_rect):
     if roi_sensor_rect is None:
         return None
+    cur_h, cur_w = temp_frame.shape[:2]
     x0, y0, x1, y1 = roi_sensor_rect
-    x0 = max(0, min(SENSOR_W - 1, int(x0)))
-    x1 = max(x0 + 1, min(SENSOR_W, int(x1)))
-    y0 = max(0, min(SENSOR_H - 1, int(y0)))
-    y1 = max(y0 + 1, min(SENSOR_H, int(y1)))
+    x0 = max(0, min(cur_w - 1, int(x0)))
+    x1 = max(x0 + 1, min(cur_w, int(x1)))
+    y0 = max(0, min(cur_h - 1, int(y0)))
+    y1 = max(y0 + 1, min(cur_h, int(y1)))
     patch = temp_frame[y0:y1, x0:x1]
     if patch.size == 0:
         return None
@@ -960,13 +1053,14 @@ def render_thermal_visual(
     Normalizes and scales in float32 before 8-bit quantization to prevent cubic banding,
     and applies smooth Gaussian blur (0.0..2.0 step 0.5) scaled proportionally to output resolution.
     """
+    cur_h = temp_frame.shape[0]
     norm_f32 = temp_to_norm_f32(temp_frame, t_min_int, t_max_int, contrast=contrast, gamma=gamma)
     norm_scaled = cv2.resize(norm_f32, (int(out_w), int(out_h)), interpolation=cv2.INTER_CUBIC)
     norm_scaled = np.clip(norm_scaled, 0.0, 1.0)
 
     blur_val = clamp_blur_level(blur_level)
     if blur_val > 0.0:
-        scale_ratio = float(out_h) / float(SENSOR_H)
+        scale_ratio = float(out_h) / float(max(1, cur_h))
         sigma = blur_val * scale_ratio * 0.5
         norm_scaled = cv2.GaussianBlur(norm_scaled, (0, 0), sigmaX=sigma, sigmaY=sigma)
         norm_scaled = np.clip(norm_scaled, 0.0, 1.0)
@@ -1020,6 +1114,8 @@ def apply_isotherm_overlay(
 def draw_line_profile_overlay(
     heatmap: np.ndarray,
     profile_result,
+    sensor_w: int,
+    sensor_h: int,
     use_kelvin: bool,
     hover_hm_pos,
 ):
@@ -1034,14 +1130,14 @@ def draw_line_profile_overlay(
 
     # Draw min (blue) and max (orange-red) dots directly along the A->P line on the thermal image
     min_sx, min_sy, _ = min_info
-    mn_px = int(round((min_sx + 0.5) * float(out_w) / float(SENSOR_W)))
-    mn_py = int(round((min_sy + 0.5) * float(out_h) / float(SENSOR_H)))
+    mn_px = int(round((min_sx + 0.5) * float(out_w) / float(sensor_w)))
+    mn_py = int(round((min_sy + 0.5) * float(out_h) / float(sensor_h)))
     cv2.circle(heatmap, (mn_px, mn_py), 4, (0, 0, 0), 2)
     cv2.circle(heatmap, (mn_px, mn_py), 3, (255, 160, 40), -1)
 
     max_sx, max_sy, _ = max_info
-    mx_px = int(round((max_sx + 0.5) * float(out_w) / float(SENSOR_W)))
-    mx_py = int(round((max_sy + 0.5) * float(out_h) / float(SENSOR_H)))
+    mx_px = int(round((max_sx + 0.5) * float(out_w) / float(sensor_w)))
+    mx_py = int(round((max_sy + 0.5) * float(out_h) / float(sensor_h)))
     cv2.circle(heatmap, (mx_px, mx_py), 4, (0, 0, 0), 2)
     cv2.circle(heatmap, (mx_px, mx_py), 3, (0, 120, 255), -1)
 
@@ -1457,11 +1553,11 @@ def compute_hud_layout(sections_structure) -> dict:
 
     pad_x, pad_y = 10, 5
     col_gap, key_gap = 8, 12
-    row_pad, hdr_pad, sep_gap = 3, 2, 2
+    row_pad, hdr_pad, sep_gap = 2, 2, 2
 
     (lbl_tmpl_w, lbl_h), lbl_b = cv2.getTextSize("LINE PROFILE", font, font_scale, thickness)
     (val_tmpl_w, val_h), val_b = cv2.getTextSize(">=500.0K (100.0%)", font, font_scale, thickness)
-    (key_tmpl_w, key_h), key_b = cv2.getTextSize("I/J-N", font, font_scale, thickness)
+    (key_tmpl_w, key_h), key_b = cv2.getTextSize("L/LT-RT", font, font_scale, thickness)
     (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/RMB", font, font_scale, thickness)
     (_, hdr_h), hdr_base = cv2.getTextSize("METROLOGY", font, hdr_scale, thickness)
 
@@ -1733,7 +1829,7 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 
 
 class ThermalMainWindow(QtWidgets.QMainWindow):
-    """Dark-themed PyQt5 main window with fixed-size HUD sidebar and screen-aware 2X..5X canvas."""
+    """Dark-themed PyQt5 main window with portrait/landscape adaptation and forced D/C centering."""
 
     def __init__(self, args: argparse.Namespace, cfg: dict, worker: CameraWorker):
         super().__init__()
@@ -1758,6 +1854,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.blur_level = clamp_blur_level(float(cfg["blur"]))
         self.alpha = max(0.1, min(3.0, round(float(cfg["contrast"]), 1)))
         self.gamma = max(0.4, min(2.2, round(float(cfg["gamma"]), 1)))
+        self.rotation_deg = normalize_rotation_deg(int(cfg["rotation_deg"]))
+        self.flip_h = bool(cfg["flip_h"])
+        self.flip_v = bool(cfg["flip_v"])
         self.markers_enabled = bool(cfg["markers_enabled"])
         self.profile_enabled = bool(cfg["profile_enabled"])
         self.auto_threshold = None
@@ -1820,13 +1919,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.colorbar_cache = ColorbarLutCache()
 
         # Initial scale must exist before building HUD sections
-        self.scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
+        self._desired_scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
+        self.scale = self._desired_scale
 
         # Precompute fixed HUD dimensions & minimum required height
         sample_sections = self._build_hud_sections(auto_thr=1.0, iso_pct=0.0, cmap_name="JET")
         self.hud_layout = compute_hud_layout(sample_sections)
 
-        self.scale = self._clamp_scale(self.scale)
+        self.scale = self._clamp_scale(self._desired_scale)
 
         self._snap_timer = QtCore.QTimer(self)
         self._snap_timer.setSingleShot(True)
@@ -1857,6 +1957,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         self._apply_window_constraints(center=True)
 
+    def _current_sensor_dims(self):
+        if self.rotation_deg in (90, 270):
+            return SENSOR_H, SENSOR_W
+        return SENSOR_W, SENSOR_H
+
     def _screen_available_client_size(self):
         app = QtWidgets.QApplication.instance()
         screen = app.primaryScreen() if app is not None else None
@@ -1867,31 +1972,34 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         frame = self.frameGeometry()
         extra_w = max(8, frame.width() - self.width()) if self.isVisible() else 12
         extra_h = max(32, frame.height() - self.height()) if self.isVisible() else 40
-        return max(640, avail.width() - extra_w), max(480, avail.height() - extra_h), avail
+        return max(480, avail.width() - extra_w), max(480, avail.height() - extra_h), avail
 
     def _min_allowed_scale(self) -> float:
+        _, cur_h = self._current_sensor_dims()
         if self.hud:
-            return max(MIN_SCALE, float(self.hud_layout["min_h"]) / float(SENSOR_H))
+            return max(MIN_SCALE, float(self.hud_layout["min_h"]) / float(cur_h))
         return MIN_SCALE
 
     def _max_allowed_scale(self) -> float:
+        cur_w, cur_h = self._current_sensor_dims()
         hud_w = int(self.hud_layout["panel_w"]) if self.hud else 0
         bar_w = COLORBAR_PANEL_W if self.colorbar_enabled else 0
         avail_w, avail_h, _ = self._screen_available_client_size()
-        avail_hm_w = max(SENSOR_W * MIN_SCALE, avail_w - hud_w - bar_w)
-        avail_hm_h = max(SENSOR_H * MIN_SCALE, avail_h - STATUS_BAR_H)
-        screen_max = min(avail_hm_w / float(SENSOR_W), avail_hm_h / float(SENSOR_H))
+        avail_hm_w = max(cur_w * MIN_SCALE, avail_w - hud_w - bar_w)
+        avail_hm_h = max(cur_h * MIN_SCALE, avail_h - STATUS_BAR_H)
+        screen_max = min(avail_hm_w / float(cur_w), avail_hm_h / float(cur_h))
         return max(self._min_allowed_scale(), min(MAX_SCALE, screen_max))
 
     def _clamp_scale(self, value: float) -> float:
         return max(self._min_allowed_scale(), min(self._max_allowed_scale(), float(value)))
 
     def _heatmap_dims(self):
+        cur_w, cur_h = self._current_sensor_dims()
         s = self._clamp_scale(self.scale)
-        out_h = int(round(SENSOR_H * s))
+        out_h = int(round(cur_h * s))
         if self.hud:
             out_h = max(out_h, int(self.hud_layout["min_h"]))
-        out_w = max(int(round(SENSOR_W * MIN_SCALE)), int(round(out_h * float(SENSOR_W) / float(SENSOR_H))))
+        out_w = max(int(round(cur_w * MIN_SCALE)), int(round(out_h * float(cur_w) / float(cur_h))))
         return out_w, out_h
 
     def _expected_window_size(self):
@@ -1901,18 +2009,19 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         return hud_w + out_w + bar_w, out_h + STATUS_BAR_H
 
     def _window_min_max_sizes(self):
+        cur_w, cur_h = self._current_sensor_dims()
         hud_w = int(self.hud_layout["panel_w"]) if self.hud else 0
         bar_w = COLORBAR_PANEL_W if self.colorbar_enabled else 0
 
         min_s = self._min_allowed_scale()
-        min_hm_h = int(math.ceil(SENSOR_H * min_s))
+        min_hm_h = int(math.ceil(cur_h * min_s))
         if self.hud:
             min_hm_h = max(min_hm_h, int(self.hud_layout["min_h"]))
-        min_hm_w = int(round(min_hm_h * float(SENSOR_W) / float(SENSOR_H)))
+        min_hm_w = int(round(min_hm_h * float(cur_w) / float(cur_h)))
 
         max_s = self._max_allowed_scale()
-        max_hm_h = max(min_hm_h, int(round(SENSOR_H * max_s)))
-        max_hm_w = max(min_hm_w, int(round(max_hm_h * float(SENSOR_W) / float(SENSOR_H))))
+        max_hm_h = max(min_hm_h, int(round(cur_h * max_s)))
+        max_hm_w = max(min_hm_w, int(round(max_hm_h * float(cur_w) / float(cur_h))))
 
         min_w = hud_w + min_hm_w + bar_w
         min_h = min_hm_h + STATUS_BAR_H
@@ -1987,13 +2096,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         dw = abs(new_w - old.width()) if old.isValid() else 1
         dh = abs(new_h - old.height()) if old.isValid() else 1
 
+        cur_w, cur_h = self._current_sensor_dims()
         hud_w = int(self.hud_layout["panel_w"]) if self.hud else 0
         bar_w = COLORBAR_PANEL_W if self.colorbar_enabled else 0
         avail_hm_w = max(1, new_w - hud_w - bar_w)
         avail_hm_h = max(1, new_h - STATUS_BAR_H)
 
-        s_w = avail_hm_w / float(SENSOR_W)
-        s_h = avail_hm_h / float(SENSOR_H)
+        s_w = avail_hm_w / float(cur_w)
+        s_h = avail_hm_h / float(cur_h)
 
         if dw > 0 and dh == 0:
             raw_s = s_w
@@ -2005,6 +2115,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         clamped_s = round(self._clamp_scale(raw_s), 4)
         if abs(clamped_s - self.scale) > 1e-4:
             self.scale = clamped_s
+            self._desired_scale = clamped_s
             self._rerender_cached_temp()
         self._snap_timer.start(90)
 
@@ -2014,16 +2125,20 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         new_s = self._clamp_scale(round((self.scale + direction * 0.2) * 10.0) / 10.0)
         if abs(new_s - self.scale) > 1e-4:
             self.scale = new_s
+            self._desired_scale = new_s
             self._apply_window_constraints(center=False)
             self._rerender_cached_temp()
 
     def _export_profile_dict(self) -> dict:
         return {
-            "scale": round(float(self.scale), 2),
+            "scale": round(float(self._desired_scale), 2),
             "colormap": int(self.colormap_idx),
             "blur": float(self.blur_level),
             "contrast": float(self.alpha),
             "gamma": float(self.gamma),
+            "rotation_deg": int(self.rotation_deg),
+            "flip_h": bool(self.flip_h),
+            "flip_v": bool(self.flip_v),
             "cal_offset": float(self.cal_offset),
             "use_kelvin": bool(self.use_kelvin),
             "emissivity": float(self.emissivity),
@@ -2098,9 +2213,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         hx = int(x) - self.last_hud_w
         hy = int(y)
         out_w, out_h = self._heatmap_dims()
+        cur_w, cur_h = self._current_sensor_dims()
         if 0 <= hx < out_w and 0 <= hy < out_h:
-            sx = max(0, min(SENSOR_W - 1, hx * SENSOR_W // out_w))
-            sy = max(0, min(SENSOR_H - 1, hy * SENSOR_H // out_h))
+            sx = max(0, min(cur_w - 1, hx * cur_w // out_w))
+            sy = max(0, min(cur_h - 1, hy * cur_h // out_h))
             self.anchor_sensor_pt = (sx, sy)
             if self.paused:
                 self._rerender_cached_temp()
@@ -2121,9 +2237,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         hx = int(x) - self.last_hud_w
         hy = int(y)
         out_w, out_h = self._heatmap_dims()
+        cur_w, cur_h = self._current_sensor_dims()
         cx = max(0, min(out_w - 1, hx))
         cy = max(0, min(out_h - 1, hy))
-        return cx * SENSOR_W // out_w, cy * SENSOR_H // out_h
+        return cx * cur_w // out_w, cy * cur_h // out_h
 
     def _on_roi_drag_start(self, x: int, y: int):
         hx = int(x) - self.last_hud_w
@@ -2172,9 +2289,51 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
     def _set_scale_and_apply(self, new_scale: float, center: bool = False):
         clamped = self._clamp_scale(new_scale)
-        if abs(clamped - self.scale) > 1e-4:
-            self.scale = clamped
+        self.scale = clamped
+        self._desired_scale = clamped
         self._apply_window_constraints(center=center)
+        self._rerender_cached_temp()
+
+    def _apply_screen_orientation_op(self, op: str):
+        """
+        Applies screen-space rotation (-90/+90/180) or mirror (H/V) seamlessly for both
+        live and paused streams, transforming cached buffers, Anchor A, ROI, and fitting window aspect.
+        """
+        is_90 = op in ("rot90", "rot270")
+        if is_90 and self.recording:
+            self._set_alert("STOP REC TO ROTATE 90 DEG", 2.0)
+            return
+
+        cur_w, cur_h = self._current_sensor_dims()
+        odd_flips = self.flip_h ^ self.flip_v
+
+        if op == "rot90":
+            self.rotation_deg = (self.rotation_deg + (-90 if odd_flips else 90)) % 360
+        elif op == "rot270":
+            self.rotation_deg = (self.rotation_deg + (90 if odd_flips else -90)) % 360
+        elif op == "rot180":
+            self.rotation_deg = (self.rotation_deg + 180) % 360
+        elif op == "fliph":
+            self.flip_h = not self.flip_h
+        elif op == "flipv":
+            self.flip_v = not self.flip_v
+
+        self.temp_filter.state = transform_matrix_screen(self.temp_filter.state, op)
+        self.last_processed_temp = transform_matrix_screen(self.last_processed_temp, op)
+        self.anchor_sensor_pt = transform_point_screen(self.anchor_sensor_pt, cur_w, cur_h, op)
+        self.roi_sensor_rect = transform_rect_screen(self.roi_sensor_rect, cur_w, cur_h, op)
+        self._roi_drag_start = None
+        self._roi_drag_cur = None
+
+        self.max_tracker.reset()
+        self.min_tracker.reset()
+        self._last_max_state = None
+        self._last_min_state = None
+
+        if is_90:
+            self.scale = self._clamp_scale(self._desired_scale)
+            self._apply_window_constraints(center=True)
+
         self._rerender_cached_temp()
 
     def _adjust_calibration(self, delta_step: float):
@@ -2205,6 +2364,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.canvas.set_bgr_frame(self.last_display_img, fullscreen=True)
         else:
             self.showNormal()
+            self.scale = self._clamp_scale(self._desired_scale)
             self._apply_window_constraints(center=True)
             if self.last_display_img is not None:
                 self.canvas.set_bgr_frame(self.last_display_img, fullscreen=False)
@@ -2217,6 +2377,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
             "matrix_unit": "C",
             "display_unit": unit_symbol(self.use_kelvin),
+            "rotation_deg": int(self.rotation_deg),
+            "flip_h": bool(self.flip_h),
+            "flip_v": bool(self.flip_v),
             "emissivity": float(self.emissivity),
             "t_refl_c": float(self.t_refl),
             "cal_offset_c": float(self.cal_offset),
@@ -2250,6 +2413,21 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "PAUSE":
             self.paused = not self.paused
             self._rerender_cached_temp()
+            return
+        elif action == "ROTATE_CCW":
+            self._apply_screen_orientation_op("rot270")
+            return
+        elif action == "ROTATE_CW":
+            self._apply_screen_orientation_op("rot90")
+            return
+        elif action == "ROTATE_180":
+            self._apply_screen_orientation_op("rot180")
+            return
+        elif action == "FLIP_H":
+            self._apply_screen_orientation_op("fliph")
+            return
+        elif action == "FLIP_V":
+            self._apply_screen_orientation_op("flipv")
             return
         elif action == "BLUR_UP":
             self.blur_level = clamp_blur_level(self.blur_level + 0.5)
@@ -2377,7 +2555,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self._set_alert("STOP REC TO TOGGLE HUD", 2.0)
             else:
                 self.hud = not self.hud
-                self.scale = self._clamp_scale(self.scale)
+                self.scale = self._clamp_scale(self._desired_scale if self.hud else self.scale)
                 self._apply_window_constraints(center=False)
                 self._rerender_cached_temp()
                 return
@@ -2478,6 +2656,19 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         gain_col = (0, 180, 255) if gain_val == "LOW" else (0, 255, 255)
         scale_str = f"{int(round(self.scale))}X" if abs(self.scale - round(self.scale)) < 0.02 else f"{self.scale:.2f}X"
 
+        rot_labels = {0: "0 DEG", 90: "+90 DEG", 180: "180 DEG", 270: "-90 DEG"}
+        rot_val = rot_labels.get(self.rotation_deg, f"{self.rotation_deg} DEG")
+        rot_col = (80, 255, 160) if self.rotation_deg != 0 else (0, 255, 255)
+
+        if self.flip_h and self.flip_v:
+            mirror_val, mirror_col = "H + V", (80, 255, 160)
+        elif self.flip_h:
+            mirror_val, mirror_col = "HORIZ (H)", (80, 255, 160)
+        elif self.flip_v:
+            mirror_val, mirror_col = "VERT (V)", (80, 255, 160)
+        else:
+            mirror_val, mirror_col = "OFF", (165, 165, 175)
+
         if self.scale_bounds.locked and self.scale_bounds.t_min_int is not None:
             l_min = int(round(to_display_temp(self.scale_bounds.t_min_int, self.use_kelvin)))
             l_max = int(round(to_display_temp(self.scale_bounds.t_max_int, self.use_kelvin)))
@@ -2530,6 +2721,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     ("CONTRAST", f"{self.alpha:.1f}", "F-V", (0, 255, 255)),
                     ("GAMMA", f"{self.gamma:.1f}", "1-2", (80, 255, 160) if abs(self.gamma - 1.0) > 1e-6 else (0, 255, 255)),
                     ("BLUR", f"{self.blur_level:.1f}", "A-Z", (0, 255, 255)),
+                    ("ROTATE", rot_val, "6/7/8", rot_col),
+                    ("MIRROR", mirror_val, "9-0", mirror_col),
                     ("SCALE", scale_str, "D-C", (0, 255, 255)),
                     ("SCALE LOCK", lock_val, lock_key, lock_col),
                     ("COLORBAR", "ON" if self.colorbar_enabled else "OFF", "K", (80, 255, 160) if self.colorbar_enabled else (165, 165, 175)),
@@ -2571,10 +2764,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
     ):
         self.scale = self._clamp_scale(self.scale)
         u = unit_symbol(self.use_kelvin)
+        cur_h, cur_w = processed_temp_frame.shape[:2]
         out_w, out_h = self._heatmap_dims()
 
         if (not update_trackers or ffc_active or stream_frozen) and self.auto_threshold is not None and self.scale_bounds.t_min_int is not None:
-            center_temp = round(float(processed_temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
+            center_temp = round(float(processed_temp_frame[cur_h // 2, cur_w // 2]), 2)
             avg_temp = round(float(np.mean(processed_temp_frame)), 2)
             frame_max_c = float(np.max(processed_temp_frame))
             frame_min_c = float(np.min(processed_temp_frame))
@@ -2669,8 +2863,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         label_font = 0.56 if out_w >= 640 else 0.46
 
         def sensor_center_to_px(col: int, row: int):
-            px = int(round((float(col) + 0.5) * float(out_w) / float(SENSOR_W)))
-            py = int(round((float(row) + 0.5) * float(out_h) / float(SENSOR_H)))
+            px = int(round((float(col) + 0.5) * float(out_w) / float(cur_w)))
+            py = int(round((float(row) + 0.5) * float(out_h) / float(cur_h)))
             return px, py
 
         # Center crosshair and temperature
@@ -2709,10 +2903,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         if active_roi is not None:
             rx0, ry0, rx1, ry1 = active_roi
-            px0 = int(round(rx0 * float(out_w) / float(SENSOR_W)))
-            py0 = int(round(ry0 * float(out_h) / float(SENSOR_H)))
-            px1 = max(px0 + 1, int(round(rx1 * float(out_w) / float(SENSOR_W))) - 1)
-            py1 = max(py0 + 1, int(round(ry1 * float(out_h) / float(SENSOR_H))) - 1)
+            px0 = int(round(rx0 * float(out_w) / float(cur_w)))
+            py0 = int(round(ry0 * float(out_h) / float(cur_h)))
+            px1 = max(px0 + 1, int(round(rx1 * float(out_w) / float(cur_w))) - 1)
+            py1 = max(py0 + 1, int(round(ry1 * float(out_h) / float(cur_h))) - 1)
             cv2.rectangle(heatmap, (px0, py0), (px1, py1), (0, 0, 0), 3)
             cv2.rectangle(heatmap, (px0, py0), (px1, py1), (255, 210, 120), 1)
             if roi_stats is not None and self._roi_drag_start is None:
@@ -2750,7 +2944,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             draw_label_near_point(heatmap, probe_label, hx, hy, out_w, out_h, label_font * 0.95, (120, 255, 120), dx=14, dy=-10)
 
         if profile_res is not None:
-            draw_line_profile_overlay(heatmap, profile_res, self.use_kelvin, hover_hm_pos)
+            draw_line_profile_overlay(heatmap, profile_res, cur_w, cur_h, self.use_kelvin, hover_hm_pos)
 
         if ffc_active:
             draw_outlined_text(heatmap, "FFC", (out_w - 46, 22), 0.52, (0, 200, 255), 1)
@@ -2853,7 +3047,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             return
 
         # ===============================================================
-        # 1. RAW DATA + FFC / FREEZE DETECTION + CALIBRATION OFFSET
+        # 1. RAW DATA + FFC / FREEZE DETECTION + ORIENTATION + CALIBRATION
         # ===============================================================
         _, thdata = np.array_split(frame, 2)
         if self._prev_thdata is not None and np.array_equal(thdata, self._prev_thdata):
@@ -2869,6 +3063,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             processed_temp_frame = self.last_processed_temp
         else:
             raw_temp_frame = parse_raw_temp_frame(thdata)
+            raw_temp_frame = apply_orientation(raw_temp_frame, self.rotation_deg, self.flip_h, self.flip_v)
             if abs(self.cal_offset) > 1e-6:
                 raw_temp_frame = raw_temp_frame + np.float32(self.cal_offset)
 
