@@ -21,7 +21,6 @@ locked scale range shifting, ROI stats, and optional High/Low gain bridge.
 
 import argparse
 from collections import deque
-from decimal import Decimal, ROUND_HALF_UP
 import importlib.util
 import json
 import math
@@ -33,89 +32,59 @@ import cv2
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from tc001.core.config import (
+    DEFAULT_OUTDIR,
+    DEFAULT_PROFILE,
+    derive_nuc_path,
+    get_default_outdir,
+    load_user_profile,
+    merge_profile_and_args,
+    parse_args,
+    print_terminal_help,
+    resolve_filesystem_path,
+    resolve_video_device,
+    save_user_profile,
+)
+from tc001.core.constants import (
+    COLORMAPS,
+    DDE_MODES,
+    DECONV_LEVELS,
+    FPS,
+    ISOTHERM_MODES,
+    KELVIN_OFFSET,
+    KEYBINDINGS_LINES,
+    MAX_SCALE,
+    MIN_SCALE,
+    NUC_CAPTURE_FRAMES,
+    PROFILE_PATH,
+    RAW_FRAME_BYTES,
+    RAW_FRAME_H,
+    SENSOR_H,
+    SENSOR_W,
+    TEMPORAL_PRESETS,
+    WINDOW_NAME,
+)
+from tc001.core.geometry import (
+    apply_orientation,
+    normalize_rotation_deg,
+    transform_matrix_screen,
+    transform_point_screen,
+    transform_rect_screen,
+)
+from tc001.core.units import (
+    clamp_blur_level,
+    format_delta_01,
+    format_temp_01,
+    nearest_temporal_preset,
+    round_math_01,
+    step_deconv_level,
+    step_temporal_frames,
+    to_display_temp,
+    unit_symbol,
+)
 
-COLORMAPS = [
-    ("Jet", cv2.COLORMAP_JET, False),
-    ("Hot", cv2.COLORMAP_HOT, False),
-    ("Magma", cv2.COLORMAP_MAGMA, False),
-    ("Inferno", cv2.COLORMAP_INFERNO, False),
-    ("Plasma", cv2.COLORMAP_PLASMA, False),
-    ("Bone", cv2.COLORMAP_BONE, False),
-    ("Spring", cv2.COLORMAP_SPRING, False),
-    ("Autumn", cv2.COLORMAP_AUTUMN, False),
-    ("Viridis", cv2.COLORMAP_VIRIDIS, False),
-    ("Parula", cv2.COLORMAP_PARULA, False),
-    # COLORMAP_RAINBOW goes Red(0)->Violet(255) in BGR; swapping B<->R turns it into Blue(cold)->Red(hot)
-    ("Inv Rainbow", cv2.COLORMAP_RAINBOW, True),
-]
-
-SENSOR_W = 256
-SENSOR_H = 192
-RAW_FRAME_H = SENSOR_H * 2
-RAW_FRAME_BYTES = SENSOR_W * RAW_FRAME_H * 2
-MIN_SCALE = 2.0
-MAX_SCALE = 5.0
-FPS = 25.0
-KELVIN_OFFSET = 273.15
-TEMPORAL_PRESETS = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256]
-ISOTHERM_MODES = ("off", "above", "band")
-DDE_MODES = ("off", "dde", "dde_phe", "dde_stat")
-DECONV_LEVELS = (0.0, 0.4, 0.7, 1.0)
-NUC_CAPTURE_FRAMES = 32
-PROFILE_PATH = os.path.expanduser("~/.config/tc001_viewer.json")
-WINDOW_NAME = "TC001 Viewer"
 HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
 WIDGET_MAX_SIZE = getattr(QtWidgets, "QWIDGETSIZE_MAX", 16777215)
-
-
-def get_default_outdir() -> str:
-    home = os.path.abspath(os.path.expanduser("~"))
-    try:
-        pics = QtCore.QStandardPaths.writableLocation(
-            QtCore.QStandardPaths.StandardLocation.PicturesLocation
-        )
-        if pics:
-            pics_abs = os.path.abspath(os.path.expanduser(pics))
-            if pics_abs != home:
-                return os.path.join(pics_abs, "Thermal")
-    except Exception:
-        pass
-    return os.path.join(home, "Pictures", "Thermal")
-
-
-DEFAULT_OUTDIR = get_default_outdir()
-
-DEFAULT_PROFILE = {
-    "scale": 4.0,
-    "colormap": 0,
-    "blur": 0.0,
-    "contrast": 1.0,
-    "gamma": 1.0,
-    "rotation_deg": 0,
-    "flip_h": False,
-    "flip_v": False,
-    "cal_offset": 0.0,
-    "use_kelvin": False,
-    "emissivity": 1.0,
-    "t_refl": 25.0,
-    "temp_frames": 2,
-    "bilateral_enabled": False,
-    "bilateral_temp_sigma": 0.25,
-    "destripe_enabled": True,
-    "nuc_enabled": True,
-    "dde_mode": "dde",
-    "dde_strength": 1.25,
-    "deconv_strength": 0.4,
-    "mfsr_enabled": False,
-    "colorbar_enabled": True,
-    "hud": True,
-    "markers_enabled": True,
-    "profile_enabled": True,
-    "iso_mode": "off",
-    "iso_temp": None,
-    "iso_band": 1.0,
-    "iso_alarm": False,
-}
 
 # US QWERTY physical key codes + same-key Cyrillic equivalents (Russian/Ukrainian)
 PHYSICAL_KEY_GROUPS = {
@@ -164,82 +133,6 @@ PHYSICAL_KEY_GROUPS = {
     "PAUSE": {ord(" "), int(QtCore.Qt.Key.Key_Space)},
     "QUIT": {27, int(QtCore.Qt.Key.Key_Escape)},
 }
-
-KEYBINDINGS_LINES = [
-    "A - Z   : BLUR + / - 0.5 (0.0..2.0, VISUAL ONLY)",
-    "S       : TOGGLE MIN / MAX MARKERS (AUTO THRESHOLD)",
-    "D - C   : SCALE + / - (2X..5X + CENTER WINDOW, ALSO MOUSE RESIZE / WHEEL)",
-    "F - V   : CONTRAST + / - (VISUAL ONLY)",
-    "1 - 2   : GAMMA - / + 0.1 (0.4..2.2, VISUAL ONLY)",
-    "6/7/8   : ROTATE -90 / +90 / 180 DEG (AUTO PORTRAIT/LANDSCAPE)",
-    "9 - 0   : MIRROR HORIZONTAL / VERTICAL",
-    "T - Y   : TEMPNR FRAMES (1=OFF, 2, 3, 4..256)",
-    "E - Q   : EMISSIVITY + / - (0.10..1.00)",
-    "3 - 4   : REFLECTED TEMP T_REFL - / + 1 C",
-    "UP - DN : CALIBRATION OFFSET +/- 0.5 C (SHIFT: +/- 0.1 C, RANGE +/-10 C)",
-    "LT - RT : SHIFT LOCKED SCALE BOUNDS (SHIFT: NARROW / WIDEN SPAN)",
-    "U       : TOGGLE UNITS (CELSIUS C / KELVIN K)",
-    "X       : TOGGLE GAIN RANGE (HIGH / LOW, REQUIRES P2Pro_cmd)",
-    "K       : 1-PT USER NUC TOGGLE / CAPTURE (SHIFT+K: RECALIBRATE ON CAP)",
-    ";       : TOGGLE WAVELET-FFT DESTRIPING (COL/ROW FPN)",
-    "G       : DETAIL MODE (OFF -> DDE -> DDE+PHE -> DDE+STAT, VISUAL ONLY)",
-    ", - .   : DDE DETAIL STRENGTH - / + 0.25 (0.50..3.00)",
-    "'       : PSF WIENER DECONVOLUTION (OFF / 0.4 / 0.7 / 1.0, VISUAL ONLY)",
-    "TAB     : TOGGLE 2X SUPER-RESOLUTION (MFSR SUB-PIXEL STACKING)",
-    "I       : ISOTHERM MODE (OFF -> ABOVE -> BAND)",
-    "J - N   : ISOTHERM TEMP + / - 0.5 (ALSO + / -)",
-    "[ - ]   : ISOTHERM BAND HALF-WIDTH - / + 0.2 (0.2..25.0)",
-    "5       : TOGGLE ISOTHERM ALARM (IN ABOVE MODE)",
-    "B       : TOGGLE 3X3 BILATERAL FILTER (VISUAL ONLY)",
-    "L       : LOCK / UNLOCK SCALE BOUNDS",
-    "M       : NEXT COLORMAP",
-    "H       : FULL VIEW MODE (TOGGLE HUD + COLORBAR + LINE PROFILE)",
-    "BKSP    : CLEAR ANCHOR A & ROI BOX",
-    "HOME    : RESET DISPLAY (CONTRAST=1.0, GAMMA=1.0, BLUR=0.0)",
-    "SPACE   : PAUSE / RESUME LIVE STREAM",
-    "P       : SNAPSHOT PNG + NPY + CSV + JSON",
-    "R - O   : START / STOP RECORD",
-    "W       : TOGGLE FULLSCREEN",
-    "ESC     : EXIT FULLSCREEN / QUIT",
-]
-
-
-def round_math_01(value: float) -> float:
-    """
-    True mathematical (arithmetic) rounding half away from zero to 0.1 precision,
-    avoiding Python's banker's rounding and negative zero (-0.0).
-    """
-    val = float(value)
-    if not math.isfinite(val):
-        return val
-    q = Decimal(str(val)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
-    res = float(q)
-    return 0.0 if res == 0.0 else res
-
-
-def format_temp_01(temp_c: float, use_kelvin: bool = False) -> str:
-    val = round_math_01(to_display_temp(temp_c, use_kelvin))
-    return f"{val:.1f}"
-
-
-def format_delta_01(delta_val: float, signed: bool = False) -> str:
-    val = round_math_01(delta_val)
-    if signed:
-        sign = "+" if val >= 0.0 else ""
-        return f"{sign}{val:.1f}"
-    return f"{val:.1f}"
-
-
-def resolve_filesystem_path(path_arg: str, default_path: str) -> str:
-    raw = str(path_arg).strip() if path_arg is not None else ""
-    if not raw:
-        raw = default_path
-    return os.path.abspath(os.path.expanduser(raw))
-
-
-def derive_nuc_path(profile_path: str) -> str:
-    parent = os.path.dirname(profile_path) or os.path.expanduser("~/.config")
-    return os.path.join(parent, "tc001_nuc_map.npz")
 
 
 def make_hud_path_font() -> QtGui.QFont:
@@ -428,120 +321,6 @@ def match_qt_action(event: QtGui.QKeyEvent):
         if candidates & codes:
             return action
     return None
-
-
-def nearest_temporal_preset(value: int) -> int:
-    return min(TEMPORAL_PRESETS, key=lambda p: abs(p - int(value)))
-
-
-def step_temporal_frames(current: int, direction: int) -> int:
-    if direction > 0:
-        for p in TEMPORAL_PRESETS:
-            if p > current:
-                return p
-        return TEMPORAL_PRESETS[-1]
-    for p in reversed(TEMPORAL_PRESETS):
-        if p < current:
-            return p
-    return TEMPORAL_PRESETS[0]
-
-
-def step_deconv_level(current: float) -> float:
-    for lvl in DECONV_LEVELS:
-        if lvl > current + 0.05:
-            return lvl
-    return DECONV_LEVELS[0]
-
-
-def clamp_blur_level(value: float) -> float:
-    clamped = max(0.0, min(2.0, float(value)))
-    return round(clamped * 2.0) / 2.0
-
-
-def normalize_rotation_deg(value: int) -> int:
-    rot = int(round(float(value) / 90.0)) * 90
-    return rot % 360
-
-
-def resolve_video_device(device_arg: str) -> str:
-    s = str(device_arg).strip()
-    if s.isdigit():
-        return f"/dev/video{s}"
-    return s
-
-
-def to_display_temp(temp_c: float, use_kelvin: bool) -> float:
-    return (float(temp_c) + KELVIN_OFFSET) if use_kelvin else float(temp_c)
-
-
-def unit_symbol(use_kelvin: bool) -> str:
-    return "K" if use_kelvin else "C"
-
-
-def _coerce_profile_value(key: str, raw_val, default_val):
-    if raw_val is None:
-        return None if key == "iso_temp" else default_val
-    if isinstance(default_val, bool):
-        if isinstance(raw_val, bool):
-            return raw_val
-        if isinstance(raw_val, (int, float)) and raw_val in (0, 1):
-            return bool(raw_val)
-        return default_val
-    if isinstance(default_val, int):
-        if isinstance(raw_val, bool):
-            return default_val
-        val = float(raw_val)
-        if not math.isfinite(val):
-            return default_val
-        return int(round(val))
-    if isinstance(default_val, float):
-        if isinstance(raw_val, bool):
-            return default_val
-        val = float(raw_val)
-        return val if math.isfinite(val) else default_val
-    if isinstance(default_val, str):
-        return str(raw_val)
-    if key == "iso_temp":
-        if isinstance(raw_val, bool):
-            return default_val
-        val = float(raw_val)
-        return val if math.isfinite(val) else default_val
-    return raw_val
-
-
-def load_user_profile(path: str = PROFILE_PATH) -> dict:
-    cfg = dict(DEFAULT_PROFILE)
-    try:
-        if os.path.isfile(path):
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            if isinstance(data, dict):
-                for key, default_val in DEFAULT_PROFILE.items():
-                    if key in data:
-                        try:
-                            cfg[key] = _coerce_profile_value(key, data[key], default_val)
-                        except (TypeError, ValueError, OverflowError):
-                            cfg[key] = default_val
-                if cfg["iso_mode"] not in ISOTHERM_MODES:
-                    cfg["iso_mode"] = DEFAULT_PROFILE["iso_mode"]
-                if cfg["dde_mode"] not in DDE_MODES:
-                    cfg["dde_mode"] = DEFAULT_PROFILE["dde_mode"]
-    except Exception:
-        pass
-    return cfg
-
-
-def save_user_profile(cfg: dict, path: str = PROFILE_PATH):
-    try:
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, indent=2, sort_keys=True)
-        os.replace(tmp_path, path)
-    except Exception:
-        pass
 
 
 class TC001HardwareBridge:
@@ -1326,108 +1105,8 @@ def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 0.25) -
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
-    parser.add_argument("--device", type=str, default="0", help="V4L2 device index or path (e.g. 0 or /dev/video0)")
-    parser.add_argument("--scale", type=float, default=None, help="Display scale multiplier (2.0..5.0)")
-    parser.add_argument("--colormap", type=int, default=None, help="Initial colormap index (0..10)")
-    parser.add_argument("--blur", type=float, default=None, help="Initial visual-only blur level (0.0..2.0 step 0.5)")
-    parser.add_argument("--contrast", type=float, default=None, help="Initial visual contrast alpha (0.1..3.0)")
-    parser.add_argument("--gamma", type=float, default=None, help="Initial visual gamma (0.4..2.2, default 1.0)")
-    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270, -90], default=None, help="Initial image rotation in degrees")
-    parser.add_argument("--flip-h", dest="flip_h", action="store_true", default=None, help="Mirror image horizontally")
-    parser.add_argument("--no-flip-h", dest="flip_h", action="store_false", default=None, help="Disable horizontal mirror")
-    parser.add_argument("--flip-v", dest="flip_v", action="store_true", default=None, help="Mirror image vertically")
-    parser.add_argument("--no-flip-v", dest="flip_v", action="store_false", default=None, help="Disable vertical mirror")
-    parser.add_argument("--markers", dest="markers_enabled", action="store_true", default=None, help="Start with min/max markers shown")
-    parser.add_argument("--no-markers", dest="markers_enabled", action="store_false", default=None, help="Start with min/max markers hidden")
-    parser.add_argument("--line-profile", dest="profile_enabled", action="store_true", default=None, help="Start with A->P profile shown")
-    parser.add_argument("--no-line-profile", dest="profile_enabled", action="store_false", default=None, help="Start with A->P profile hidden")
-    parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
-    parser.add_argument(
-        "--temp-frames",
-        type=int,
-        default=None,
-        help="Temporal denoise averaging frames (1=OFF, 2, 3, 4, 8, 16, 32, 64, 128, 256)",
-    )
-    parser.add_argument("--cal-offset", type=float, default=None, help="Calibration temperature offset in C (-10.0..+10.0)")
-    parser.add_argument("--kelvin", dest="use_kelvin", action="store_true", default=None, help="Display temperatures in Kelvin")
-    parser.add_argument("--celsius", dest="use_kelvin", action="store_false", default=None, help="Display temperatures in Celsius")
-    parser.add_argument("--emissivity", type=float, default=None, help="Target surface emissivity (0.10..1.00)")
-    parser.add_argument("--t-refl", type=float, default=None, help="Reflected ambient temperature in Celsius")
-    parser.add_argument("--iso-mode", type=str, default=None, choices=ISOTHERM_MODES, help="Initial isotherm mode: off, above, or band")
-    parser.add_argument("--iso-temp", type=float, default=None, help="Initial isotherm temperature in Celsius")
-    parser.add_argument("--iso-band", type=float, default=None, help="Half-width in C/K for band isotherm (+/-)")
-    parser.add_argument("--alarm", dest="iso_alarm", action="store_true", default=None, help="Enable isotherm alarm in ABOVE mode")
-    parser.add_argument("--no-alarm", dest="iso_alarm", action="store_false", default=None, help="Disable isotherm alarm")
-    parser.add_argument("--bilateral", dest="bilateral_enabled", action="store_true", default=None, help="Enable 3x3 visual bilateral filter")
-    parser.add_argument("--no-bilateral", dest="bilateral_enabled", action="store_false", default=None, help="Disable 3x3 visual bilateral filter")
-    parser.add_argument(
-        "--bilateral-temp-sigma",
-        type=float,
-        default=None,
-        help="Temperature sigma in C for visual 3x3 bilateral filter",
-    )
-    parser.add_argument("--destripe", dest="destripe_enabled", action="store_true", default=None, help="Enable Wavelet-FFT destriping")
-    parser.add_argument("--no-destripe", dest="destripe_enabled", action="store_false", default=None, help="Disable Wavelet-FFT destriping")
-    parser.add_argument("--nuc", dest="nuc_enabled", action="store_true", default=None, help="Enable saved 1-point user NUC if present")
-    parser.add_argument("--no-nuc", dest="nuc_enabled", action="store_false", default=None, help="Disable 1-point user NUC")
-    parser.add_argument("--dde", dest="dde_mode", type=str, choices=DDE_MODES, default=None, help="Detail enhancement mode: off, dde, dde_phe, or dde_stat")
-    parser.add_argument("--dde-strength", type=float, default=None, help="DDE detail boost strength (0.5..3.0)")
-    parser.add_argument("--deconv", dest="deconv_strength", type=float, default=None, help="Wiener PSF deconvolution strength (0.0..1.0)")
-    parser.add_argument("--mfsr", dest="mfsr_enabled", action="store_true", default=None, help="Start with 2X multi-frame super-resolution enabled")
-    parser.add_argument("--no-mfsr", dest="mfsr_enabled", action="store_false", default=None, help="Start with 2X multi-frame super-resolution disabled")
-    parser.add_argument("--colorbar", dest="colorbar_enabled", action="store_true", default=None, help="Start with right colorbar panel shown")
-    parser.add_argument("--no-colorbar", dest="colorbar_enabled", action="store_false", default=None, help="Start with right colorbar panel hidden")
-    parser.add_argument("--hud", dest="hud", action="store_true", default=None, help="Start with left HUD panel shown")
-    parser.add_argument("--no-hud", dest="hud", action="store_false", default=None, help="Start with left HUD panel hidden")
-    parser.add_argument("--clean-snap", action="store_true", help="Also save a HUD-free PNG on snapshot")
-    parser.add_argument("--no-csv", action="store_true", help="Do not export .csv temperature matrix on snapshot")
-    parser.add_argument("--no-meta", action="store_true", help="Do not export .json metadata on snapshot")
-    parser.add_argument("--no-profile", action="store_true", help="Do not load or save the JSON config profile")
-    parser.add_argument(
-        "--config",
-        "--profile",
-        dest="profile_path",
-        type=str,
-        default=PROFILE_PATH,
-        help=f"Path to JSON config/profile file (default: {PROFILE_PATH})",
-    )
-    parser.add_argument(
-        "--outdir",
-        type=str,
-        default=DEFAULT_OUTDIR,
-        help=f"Directory for snapshots and recordings (default: {DEFAULT_OUTDIR})",
-    )
-    return parser.parse_args()
-
-
-def merge_profile_and_args(args: argparse.Namespace, profile_path: str) -> dict:
-    cfg = dict(DEFAULT_PROFILE) if args.no_profile else load_user_profile(profile_path)
-    for key in DEFAULT_PROFILE:
-        val = getattr(args, key, None)
-        if val is not None:
-            cfg[key] = val
-    if args.rotate is not None:
-        cfg["rotation_deg"] = normalize_rotation_deg(args.rotate)
-    return cfg
-
-
-def print_terminal_help(save_dir: str, profile_path: str, no_profile: bool):
-    print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
-    for line in KEYBINDINGS_LINES:
-        print(f"  {line}")
-    print("  LMB         : SET ANCHOR POINT A / CLICK [COPY] IN HUD TO COPY PATH")
-    print("  RMB         : CLEAR ANCHOR POINT A")
-    print("  SHIFT + LMB : DRAG ROI BOX (MIN / AVG / MAX)")
-    print("  SHIFT + RMB : CLEAR ROI BOX")
-    print(f"  SAVE PATH   : {save_dir}")
-    print(f"  CONFIG PATH : {profile_path}{' (DISABLED)' if no_profile else ''}")
-    print("================================================\n")
-
-
 # ---------------------------------------------------------------------------
-# STAGE 1 & 2: RAW DATA DECODING, ORIENTATION, EMISSIVITY & CALIBRATION
+# STAGE 1 & 2: RAW DATA DECODING & EMISSIVITY
 # ---------------------------------------------------------------------------
 def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
     return (raw_values / 64.0) - 273.15
@@ -1438,72 +1117,6 @@ def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
     hi = thdata[..., 1].astype(np.uint16)
     raw_frame = (hi << 8) | lo
     return raw_to_celsius(raw_frame.astype(np.float32))
-
-
-def apply_orientation(temp_frame: np.ndarray, rotation_deg: int, flip_h: bool, flip_v: bool) -> np.ndarray:
-    out = temp_frame
-    rot = normalize_rotation_deg(rotation_deg)
-    if rot == 90:
-        out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
-    elif rot == 180:
-        out = cv2.rotate(out, cv2.ROTATE_180)
-    elif rot == 270:
-        out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-    if flip_h and flip_v:
-        out = cv2.flip(out, -1)
-    elif flip_h:
-        out = cv2.flip(out, 1)
-    elif flip_v:
-        out = cv2.flip(out, 0)
-    return np.ascontiguousarray(out)
-
-
-def transform_matrix_screen(arr: np.ndarray, op: str) -> np.ndarray:
-    if arr is None:
-        return None
-    if op == "rot90":
-        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_90_CLOCKWISE))
-    if op == "rot270":
-        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_90_COUNTERCLOCKWISE))
-    if op == "rot180":
-        return np.ascontiguousarray(cv2.rotate(arr, cv2.ROTATE_180))
-    if op == "fliph":
-        return np.ascontiguousarray(cv2.flip(arr, 1))
-    if op == "flipv":
-        return np.ascontiguousarray(cv2.flip(arr, 0))
-    return arr
-
-
-def transform_point_screen(pt, w: int, h: int, op: str):
-    if pt is None:
-        return None
-    x, y = int(pt[0]), int(pt[1])
-    if op == "rot90":
-        return (h - 1 - y, x)
-    if op == "rot270":
-        return (y, w - 1 - x)
-    if op == "rot180":
-        return (w - 1 - x, h - 1 - y)
-    if op == "fliph":
-        return (w - 1 - x, y)
-    if op == "flipv":
-        return (x, h - 1 - y)
-    return (x, y)
-
-
-def transform_rect_screen(rect, w: int, h: int, op: str):
-    if rect is None:
-        return None
-    x0, y0, x1, y1 = rect
-    p1 = transform_point_screen((x0, y0), w, h, op)
-    p2 = transform_point_screen((x1 - 1, y1 - 1), w, h, op)
-    return (
-        min(p1[0], p2[0]),
-        min(p1[1], p2[1]),
-        max(p1[0], p2[0]) + 1,
-        max(p1[1], p2[1]) + 1,
-    )
 
 
 def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_refl_c: float) -> np.ndarray:
@@ -4773,3 +4386,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
