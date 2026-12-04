@@ -31,6 +31,46 @@ SENSOR_H = 192
 WINDOW_NAME = "Thermal"
 
 
+class ExtremumTracker:
+    """Stabilizes min/max coordinates and temperatures against frame-to-frame noise."""
+
+    def __init__(self, window_size: int = 8, hysteresis: float = 0.4):
+        self.window_size = max(1, int(window_size))
+        self.hysteresis = max(0.0, float(hysteresis))
+        self.samples = []  # list of (col, row, temp)
+        self.active = False
+
+    def update(self, col: int, row: int, temp_val: float, should_show: bool):
+        if not should_show and not self.active:
+            return None
+
+        # Keep marker while within hysteresis band around threshold; reset cleanly when well below
+        if not should_show and self.active:
+            if len(self.samples) == 0:
+                self.active = False
+                return None
+            last_t = self.samples[-1][2]
+            if abs(temp_val - last_t) > max(self.hysteresis, 1.5):
+                self.active = False
+                self.samples.clear()
+                return None
+
+        self.samples.append((float(col), float(row), float(temp_val)))
+        if len(self.samples) > self.window_size:
+            self.samples.pop(0)
+
+        arr = np.asarray(self.samples, dtype=np.float32)
+        smooth_col = int(round(float(np.mean(arr[:, 0]))))
+        smooth_row = int(round(float(np.mean(arr[:, 1]))))
+        smooth_temp = round(float(np.mean(arr[:, 2])), 1)
+        self.active = True
+        return smooth_col, smooth_row, smooth_temp
+
+    def reset(self):
+        self.active = False
+        self.samples.clear()
+
+
 def is_raspberrypi() -> bool:
     try:
         with io.open("/sys/firmware/devicetree/base/model", "r") as model_file:
@@ -42,11 +82,12 @@ def is_raspberrypi() -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
-    parser.add_argument("--scale", type=int, default=3, help="Display scale multiplier (1..5)")
+    parser.add_argument("--scale", type=int, default=4, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
-    parser.add_argument("--blur", type=int, default=0, help="Initial blur level (0..10)")
+    parser.add_argument("--blur", type=int, default=1, help="Initial blur level (0..10)")
     parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
+    parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
@@ -68,13 +109,16 @@ def extract_temperatures(thdata: np.ndarray):
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
-    min_idx = int(np.argmin(temp_frame))
-    min_row, min_col = divmod(min_idx, SENSOR_W)
-    min_temp = round(float(temp_frame[min_row, min_col]), 2)
+    # Spatial smoothing suppresses hot/cold single-pixel noise before extremum search
+    temp_smooth = cv2.GaussianBlur(temp_frame, (5, 5), 0)
 
-    max_idx = int(np.argmax(temp_frame))
+    min_idx = int(np.argmin(temp_smooth))
+    min_row, min_col = divmod(min_idx, SENSOR_W)
+    min_temp = round(float(temp_frame[min_row, min_col]), 1)
+
+    max_idx = int(np.argmax(temp_smooth))
     max_row, max_col = divmod(max_idx, SENSOR_W)
-    max_temp = round(float(temp_frame[max_row, max_col]), 2)
+    max_temp = round(float(temp_frame[max_row, max_col]), 1)
 
     return temp_frame, center_temp, avg_temp, min_temp, (min_col, min_row), max_temp, (max_col, max_row)
 
@@ -127,6 +171,8 @@ def main() -> int:
     last_snap_str = "None"
 
     hover_pos = None
+    max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+    min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos
@@ -155,7 +201,7 @@ def main() -> int:
                 continue
 
             imdata, thdata = np.array_split(frame, 2)
-            temp_frame, center_temp, avg_temp, min_temp, min_pt, max_temp, max_pt = extract_temperatures(thdata)
+            temp_frame, center_temp, avg_temp, min_raw_c, min_pt, max_raw_c, max_pt = extract_temperatures(thdata)
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
@@ -179,18 +225,26 @@ def main() -> int:
             cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
             draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 10, cy - 10), 0.45, (0, 255, 255), 1)
 
-            # Floating max / min markers
-            if max_temp > avg_temp + threshold:
-                mx, my = max_pt[0] * scale, max_pt[1] * scale
+            # Stabilized floating max / min markers
+            show_max = max_raw_c > (avg_temp + threshold)
+            show_min = min_raw_c < (avg_temp - threshold)
+
+            max_state = max_tracker.update(max_pt[0], max_pt[1], max_raw_c, show_max)
+            min_state = min_tracker.update(min_pt[0], min_pt[1], min_raw_c, show_min)
+
+            if max_state is not None:
+                scol, srow, smax_c = max_state
+                mx, my = scol * scale, srow * scale
                 cv2.circle(heatmap, (mx, my), 5, (0, 0, 0), 2)
                 cv2.circle(heatmap, (mx, my), 5, (0, 0, 255), -1)
-                draw_outlined_text(heatmap, f"{max_temp:.2f} C", (mx + 10, my + 5), 0.45, (0, 255, 255), 1)
+                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 10, my + 5), 0.45, (0, 255, 255), 1)
 
-            if min_temp < avg_temp - threshold:
-                lx, ly = min_pt[0] * scale, min_pt[1] * scale
+            if min_state is not None:
+                scol, srow, smin_c = min_state
+                lx, ly = scol * scale, srow * scale
                 cv2.circle(heatmap, (lx, ly), 5, (0, 0, 0), 2)
                 cv2.circle(heatmap, (lx, ly), 5, (255, 0, 0), -1)
-                draw_outlined_text(heatmap, f"{min_temp:.2f} C", (lx + 10, ly + 5), 0.45, (0, 255, 255), 1)
+                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 10, ly + 5), 0.45, (0, 255, 255), 1)
 
             # Cursor probe readout
             if hover_pos is not None:
@@ -234,8 +288,12 @@ def main() -> int:
                 blur_level = max(0, blur_level - 1)
             elif key == ord("s"):
                 threshold = round(threshold + 0.5, 1)
+                max_tracker.reset()
+                min_tracker.reset()
             elif key == ord("x"):
                 threshold = max(0.0, round(threshold - 0.5, 1))
+                max_tracker.reset()
+                min_tracker.reset()
             elif key == ord("d"):
                 scale = min(5, scale + 1)
                 if not fullscreen and not is_pi:
@@ -271,7 +329,6 @@ def main() -> int:
                 if not fullscreen and not is_pi:
                     cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
 
-            # Stop if user closed the window via titlebar button
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
