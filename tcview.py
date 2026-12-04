@@ -41,7 +41,7 @@ COLORMAPS = [
 SENSOR_W = 256
 SENSOR_H = 192
 FPS = 25.0
-TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+TEMPORAL_PRESETS = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256]
 MAX_TEMPORAL_FRAMES = TEMPORAL_PRESETS[-1]
 WINDOW_NAME = "Thermal"
 
@@ -784,13 +784,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
     def _on_anchor_clear(self):
         self.anchor_sensor_pt = None
 
-    def _center_window(self, width: int, height: int):
+    def _place_window_centered(self, width: int, height: int):
         if self.fullscreen:
-            return
+            return 0, 0
         app = QtWidgets.QApplication.instance()
-        screen = None
-        if app is not None:
-            screen = app.screenAt(self.frameGeometry().center()) or app.primaryScreen()
+        screen = app.primaryScreen() if app is not None else None
+        if app is not None and self.windowHandle() is not None and self.windowHandle().screen() is not None:
+            screen = self.windowHandle().screen()
 
         avail = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, 1920, 1080)
 
@@ -798,25 +798,37 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         extra_w = max(0, frame.width() - self.width())
         extra_h = max(0, frame.height() - self.height())
 
-        full_w = int(width) + extra_w
-        full_h = int(height) + extra_h
-
-        pos_x = avail.x() + max(0, (avail.width() - full_w) // 2)
-        pos_y = avail.y() + max(0, (avail.height() - full_h) // 2)
+        pos_x = avail.x() + max(0, (avail.width() - (int(width) + extra_w)) // 2)
+        pos_y = avail.y() + max(0, (avail.height() - (int(height) + extra_h)) // 2)
 
         self.move(int(pos_x), int(pos_y))
+        wh = self.windowHandle()
+        if wh is not None:
+            wh.setPosition(int(pos_x), int(pos_y))
+        return int(pos_x), int(pos_y)
 
-        # Резервный перенос через wmctrl/xdotool на случай, если WM игнорирует Qt move()
-        win_id = int(self.winId())
-        if win_id > 0:
-            QtCore.QProcess.startDetached(
-                "wmctrl", ["-i", "-r", str(win_id), "-e", f"0,{int(pos_x)},{int(pos_y)},-1,-1"]
-            )
-
-    def _schedule_recenter(self, width: int, height: int):
+    def _apply_scale_and_center(self, display_img: np.ndarray):
         if self.fullscreen:
             return
-        QtCore.QTimer.singleShot(30, lambda cw=width, ch=height: self._center_window(cw, ch))
+        h, w = display_img.shape[:2]
+        self.canvas.setFixedSize(w, h)
+        self.setMinimumSize(w, h)
+        self.setMaximumSize(w, h)
+        self.resize(w, h)
+
+        def _do_recenter():
+            if self.fullscreen:
+                return
+            px, py = self._place_window_centered(w, h)
+            if abs(self.x() - px) > 4 or abs(self.y() - py) > 4:
+                self.hide()
+                self.move(px, py)
+                self.show()
+                wh = self.windowHandle()
+                if wh is not None:
+                    wh.setPosition(px, py)
+
+        QtCore.QTimer.singleShot(40, _do_recenter)
 
     def _sync_window_geometry(self, display_img: np.ndarray):
         if self.fullscreen:
@@ -824,22 +836,12 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         h, w = display_img.shape[:2]
         size_changed = (w, h) != self._last_geometry_size
         if size_changed:
-            self.canvas.setFixedSize(w, h)
-            self.setMinimumSize(w, h)
-            self.setMaximumSize(w, h)
-            self.resize(w, h)
             self._last_geometry_size = (w, h)
 
         if self._needs_recenter or size_changed:
             self._needs_recenter = False
-            self._schedule_recenter(w, h)
+            self._apply_scale_and_center(display_img)
 
-    def resizeEvent(self, event: QtGui.QResizeEvent):
-        super().resizeEvent(event)
-        if not self.fullscreen and self._last_geometry_size is not None:
-            w, h = self._last_geometry_size
-            QtCore.QTimer.singleShot(0, lambda cw=w, ch=h: self._center_window(cw, ch))
-            
     def _set_scale(self, new_scale: int):
         clamped = int(max(1, min(5, new_scale)))
         if clamped != self.scale:
