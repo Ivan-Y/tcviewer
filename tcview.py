@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
-with a native PyQt5 dark-theme window (no toolbar, no RGB status strip,
-default integer scale 4x, and window centering attempt on scale changes).
+with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
+auto-reconnect, radiometric emissivity correction, ROI measurements, scale lock,
+and aspect-preserving fullscreen scaling.
 
 Strict processing pipeline:
-  1. RAW data     : 16-bit telemetry -> Celsius float32 matrix
-  2. TEMPNR       : Power-of-two motion-aware temporal denoising (1=OFF .. 256 frames)
-  3. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference)
-  4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
-                    hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
-  5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur,
-                    dark theme status bar, and crisp HUD overlays
+  1. RAW data     : 16-bit little-endian telemetry -> apparent Celsius float32 matrix
+  2. EMISSIVITY   : Radiometric correction for emissivity (0.10..1.00) & reflected temp
+  3. TEMPNR       : Smooth motion-aware temporal denoising (1=OFF .. 256 frames)
+  4. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + thermal delta)
+  5. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
+                    debounced/lockable scale bounds, anchor A, cursor P, delta-T, and ROI stats
+  6. VISUAL STAGE : Float32 normalization + contrast + cubic upscale + scale-consistent blur,
+                    synchronized colorbar LUT, dark status bar, HUD, and fullscreen Qt scaling
 """
 
 import argparse
 import math
 import os
 import sys
+import threading
 import time
 import cv2
 import numpy as np
@@ -35,17 +38,20 @@ COLORMAPS = [
     ("Autumn", cv2.COLORMAP_AUTUMN, False),
     ("Viridis", cv2.COLORMAP_VIRIDIS, False),
     ("Parula", cv2.COLORMAP_PARULA, False),
+    # COLORMAP_RAINBOW goes Red(0)->Violet(255) in BGR; swapping B<->R turns it into Blue(cold)->Red(hot)
     ("Inv Rainbow", cv2.COLORMAP_RAINBOW, True),
 ]
 
 SENSOR_W = 256
 SENSOR_H = 192
+RAW_FRAME_H = SENSOR_H * 2
+RAW_FRAME_BYTES = SENSOR_W * RAW_FRAME_H * 2
 FPS = 25.0
 TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
-MAX_TEMPORAL_FRAMES = TEMPORAL_PRESETS[-1]
 WINDOW_NAME = "Thermal"
+HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
 
-# US QWERTY physical key codes + same-key Cyrillic equivalents for layout independence
+# US QWERTY physical key codes + same-key Cyrillic equivalents (Russian/Ukrainian)
 PHYSICAL_KEY_GROUPS = {
     "BLUR_UP": {ord("a"), ord("A"), ord("ф"), ord("Ф")},
     "BLUR_DOWN": {ord("z"), ord("Z"), ord("я"), ord("Я")},
@@ -56,17 +62,21 @@ PHYSICAL_KEY_GROUPS = {
     "CONTRAST_UP": {ord("f"), ord("F"), ord("а"), ord("А")},
     "CONTRAST_DOWN": {ord("v"), ord("V"), ord("м"), ord("М")},
     "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
-    "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н"), ord("ї"), ord("Ї")},
+    "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н")},
+    "EMISS_UP": {ord("e"), ord("E"), ord("у"), ord("У")},
+    "EMISS_DOWN": {ord("q"), ord("Q"), ord("й"), ord("Й")},
     "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
     "COLORBAR": {ord("k"), ord("K"), ord("л"), ord("Л")},
+    "SCALE_LOCK": {ord("l"), ord("L"), ord("д"), ord("Д")},
     "CLEAR_ANCHOR": {ord("g"), ord("G"), ord("п"), ord("П")},
+    "CLEAR_ROI": {ord("u"), ord("U"), ord("г"), ord("Г")},
     "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
     "HUD": {ord("h"), ord("H"), ord("р"), ord("Р")},
     "SNAPSHOT": {ord("p"), ord("P"), ord("з"), ord("З")},
     "REC_START": {ord("r"), ord("R"), ord("к"), ord("К")},
     "REC_STOP": {ord("o"), ord("O"), ord("щ"), ord("Щ")},
     "FULLSCREEN": {ord("w"), ord("W"), ord("ц"), ord("Ц")},
-    "QUIT": {27, QtCore.Qt.Key_Escape},
+    "QUIT": {27, int(QtCore.Qt.Key_Escape)},
 }
 
 KEYBINDINGS_LINES = [
@@ -74,10 +84,12 @@ KEYBINDINGS_LINES = [
     "S - X : THRESHOLD + / -",
     "D - C : SCALE + / - (INTEGER 1X..5X)",
     "F - V : CONTRAST + / - (VISUAL ONLY)",
-    "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
+    "T - Y : TEMPNR FRAMES (1=OFF, 2..256)",
+    "E - Q : EMISSIVITY + / - (0.10..1.00)",
     "B     : TOGGLE 3X3 BILATERAL FILTER",
     "K     : TOGGLE COLORBAR",
-    "G     : CLEAR POINT A (LMB SET / RMB CLEAR)",
+    "L     : LOCK / UNLOCK SCALE BOUNDS",
+    "G / U : CLEAR POINT A / CLEAR ROI",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE HUD",
     "P     : SNAPSHOT PNG + TEMP MATRIX (.NPY)",
@@ -116,6 +128,10 @@ def build_dark_palette() -> QtGui.QPalette:
 
 
 def match_qt_action(event: QtGui.QKeyEvent):
+    # Do not hijack system shortcuts like Ctrl+C, Ctrl+W, Alt+F4
+    if event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.MetaModifier):
+        return None
+
     key_code = int(event.key())
     if key_code in PHYSICAL_KEY_GROUPS["QUIT"]:
         return "QUIT"
@@ -143,35 +159,144 @@ def step_temporal_frames(current: int, direction: int) -> int:
             if p > current:
                 return p
         return TEMPORAL_PRESETS[-1]
-    else:
-        for p in reversed(TEMPORAL_PRESETS):
-            if p < current:
-                return p
-        return TEMPORAL_PRESETS[0]
+    for p in reversed(TEMPORAL_PRESETS):
+        if p < current:
+            return p
+    return TEMPORAL_PRESETS[0]
+
+
+def resolve_video_device(device_arg: str) -> str:
+    s = str(device_arg).strip()
+    if s.isdigit():
+        return f"/dev/video{s}"
+    return s
+
+
+class CameraWorker(QtCore.QThread):
+    """Non-blocking V4L2 camera capture thread with shape normalization and auto-reconnect."""
+
+    frame_available = QtCore.pyqtSignal()
+    status_changed = QtCore.pyqtSignal(bool, str)
+
+    def __init__(self, device_source: str, parent=None):
+        super().__init__(parent)
+        self.device_source = device_source
+        self._lock = threading.Lock()
+        self._latest_frame = None
+        self._signal_pending = False
+
+    def take_latest_frame(self):
+        with self._lock:
+            frame = self._latest_frame
+            self._latest_frame = None
+            self._signal_pending = False
+            return frame
+
+    def _open_capture(self):
+        cap = cv2.VideoCapture(self.device_source, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            cap.release()
+            return None
+        cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"YUYV"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, SENSOR_W)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RAW_FRAME_H)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        return cap
+
+    @staticmethod
+    def _normalize_raw_frame(frame: np.ndarray):
+        if frame is None or frame.size != RAW_FRAME_BYTES:
+            return None
+        if frame.dtype != np.uint8:
+            frame = frame.view(np.uint8)
+        return np.ascontiguousarray(frame).reshape((RAW_FRAME_H, SENSOR_W, 2))
+
+    def run(self):
+        cap = None
+        fail_count = 0
+        was_connected = False
+
+        try:
+            while not self.isInterruptionRequested():
+                if cap is None:
+                    cap = self._open_capture()
+                    if cap is None:
+                        if was_connected:
+                            was_connected = False
+                        self.status_changed.emit(False, f"CAMERA OFFLINE ({self.device_source})")
+                        self.msleep(600)
+                        continue
+                    fail_count = 0
+                    was_connected = True
+                    self.status_changed.emit(True, "CAMERA ONLINE")
+
+                ret, frame = cap.read()
+                norm_frame = self._normalize_raw_frame(frame) if ret else None
+
+                if norm_frame is None:
+                    fail_count += 1
+                    if fail_count >= 5:
+                        cap.release()
+                        cap = None
+                        was_connected = False
+                        self.status_changed.emit(False, f"CAMERA LOST ({self.device_source}), RECONNECTING...")
+                        self.msleep(500)
+                    else:
+                        self.msleep(20)
+                    continue
+
+                fail_count = 0
+                should_emit = False
+                with self._lock:
+                    self._latest_frame = norm_frame
+                    if not self._signal_pending:
+                        self._signal_pending = True
+                        should_emit = True
+
+                if should_emit:
+                    self.frame_available.emit()
+        finally:
+            if cap is not None:
+                cap.release()
 
 
 class ExtremumTracker:
-    """Stabilizes min/max coordinates and temperatures against frame-to-frame noise."""
+    """
+    Stabilizes min/max coordinates and temperatures against noise using
+    threshold hysteresis (against avg_temp) and hotspot jump protection.
+    """
 
-    def __init__(self, window_size: int = 8, hysteresis: float = 0.4):
+    def __init__(self, window_size: int = 8, hysteresis: float = 0.4, jump_thresh: float = 20.0):
         self.window_size = max(1, int(window_size))
         self.hysteresis = max(0.0, float(hysteresis))
+        self.jump_thresh = max(1.0, float(jump_thresh))
         self.samples = []
         self.active = False
 
-    def update(self, col: int, row: int, temp_val: float, should_show: bool):
-        if not should_show and not self.active:
-            return None
+    def update(self, col: int, row: int, temp_val: float, avg_temp: float, threshold: float, mode: str = "max"):
+        if mode == "max":
+            enter_cond = temp_val > (avg_temp + threshold)
+            stay_cond = temp_val > (avg_temp + max(0.0, threshold - self.hysteresis))
+        else:
+            enter_cond = temp_val < (avg_temp - threshold)
+            stay_cond = temp_val < (avg_temp - max(0.0, threshold - self.hysteresis))
 
-        if not should_show and self.active:
-            if len(self.samples) == 0:
-                self.active = False
+        if not self.active:
+            if not enter_cond:
                 return None
-            last_t = self.samples[-1][2]
-            if abs(temp_val - last_t) > max(self.hysteresis, 1.5):
+            self.active = True
+        else:
+            if not stay_cond:
                 self.active = False
                 self.samples.clear()
                 return None
+
+        if self.samples:
+            prev_col, prev_row, _ = self.samples[-1]
+            if math.hypot(float(col) - prev_col, float(row) - prev_row) > self.jump_thresh:
+                # Prevent spatial midpoint ghosting when another hotspot becomes dominant
+                self.samples.clear()
 
         self.samples.append((float(col), float(row), float(temp_val)))
         if len(self.samples) > self.window_size:
@@ -181,7 +306,6 @@ class ExtremumTracker:
         smooth_col = int(round(float(np.mean(arr[:, 0]))))
         smooth_row = int(round(float(np.mean(arr[:, 1]))))
         smooth_temp = round(float(np.mean(arr[:, 2])), 1)
-        self.active = True
         return smooth_col, smooth_row, smooth_temp
 
     def reset(self):
@@ -191,32 +315,51 @@ class ExtremumTracker:
 
 class ScaleBoundsController:
     """
-    Updates integer colorbar bounds only when marker-derived bounds shift by
-    at least `min_delta` (0.5 C) and hold steady for at least `confirm_frames` (25).
+    Debounces integer colorbar bounds using consistent directional shift over `confirm_frames`,
+    preventing oscillation lockups while supporting manual scale locking.
     """
 
-    def __init__(self, min_delta: float = 0.5, confirm_frames: int = 25):
-        self.min_delta = float(min_delta)
+    def __init__(self, confirm_frames: int = 25):
         self.confirm_frames = max(1, int(confirm_frames))
+        self.locked = False
 
         self.t_min_int = None
         self.t_max_int = None
 
-        self._cand_max = None
+        self._cand_max_dir = 0
         self._cand_max_count = 0
+        self._cand_max_vals = []
 
-        self._cand_min = None
+        self._cand_min_dir = 0
         self._cand_min_count = 0
+        self._cand_min_vals = []
 
     def reset(self):
+        if self.locked:
+            return
         self.t_min_int = None
         self.t_max_int = None
-        self._cand_max = None
+        self._cand_max_dir = 0
         self._cand_max_count = 0
-        self._cand_min = None
+        self._cand_max_vals.clear()
+        self._cand_min_dir = 0
         self._cand_min_count = 0
+        self._cand_min_vals.clear()
+
+    def set_locked(self, locked: bool):
+        self.locked = bool(locked)
+        if not self.locked:
+            self._cand_max_dir = 0
+            self._cand_max_count = 0
+            self._cand_max_vals.clear()
+            self._cand_min_dir = 0
+            self._cand_min_count = 0
+            self._cand_min_vals.clear()
 
     def update(self, max_state, min_state, frame_max_c: float, frame_min_c: float):
+        if self.locked and self.t_min_int is not None and self.t_max_int is not None:
+            return self.t_min_int, self.t_max_int
+
         max_ref = float(max_state[2]) if max_state is not None else float(frame_max_c)
         min_ref = float(min_state[2]) if min_state is not None else float(frame_min_c)
 
@@ -230,35 +373,45 @@ class ScaleBoundsController:
             self.t_max_int = target_max
             return self.t_min_int, self.t_max_int
 
-        if abs(float(target_max) - float(self.t_max_int)) >= self.min_delta:
-            if self._cand_max == target_max:
+        if target_max != self.t_max_int:
+            direction = 1 if target_max > self.t_max_int else -1
+            if self._cand_max_dir == direction:
                 self._cand_max_count += 1
+                self._cand_max_vals.append(target_max)
             else:
-                self._cand_max = target_max
+                self._cand_max_dir = direction
                 self._cand_max_count = 1
+                self._cand_max_vals = [target_max]
 
             if self._cand_max_count >= self.confirm_frames:
-                self.t_max_int = target_max
-                self._cand_max = None
+                self.t_max_int = int(round(float(np.median(self._cand_max_vals))))
+                self._cand_max_dir = 0
                 self._cand_max_count = 0
+                self._cand_max_vals.clear()
         else:
-            self._cand_max = None
+            self._cand_max_dir = 0
             self._cand_max_count = 0
+            self._cand_max_vals.clear()
 
-        if abs(float(target_min) - float(self.t_min_int)) >= self.min_delta:
-            if self._cand_min == target_min:
+        if target_min != self.t_min_int:
+            direction = 1 if target_min > self.t_min_int else -1
+            if self._cand_min_dir == direction:
                 self._cand_min_count += 1
+                self._cand_min_vals.append(target_min)
             else:
-                self._cand_min = target_min
+                self._cand_min_dir = direction
                 self._cand_min_count = 1
+                self._cand_min_vals = [target_min]
 
             if self._cand_min_count >= self.confirm_frames:
-                self.t_min_int = target_min
-                self._cand_min = None
+                self.t_min_int = int(round(float(np.median(self._cand_min_vals))))
+                self._cand_min_dir = 0
                 self._cand_min_count = 0
+                self._cand_min_vals.clear()
         else:
-            self._cand_min = None
+            self._cand_min_dir = 0
             self._cand_min_count = 0
+            self._cand_min_vals.clear()
 
         if self.t_max_int <= self.t_min_int:
             self.t_max_int = self.t_min_int + 1
@@ -267,12 +420,12 @@ class ScaleBoundsController:
 
 
 class TemporalTempFilter:
-    """Motion-aware temporal filter parameterized by equivalent frame window N."""
+    """Motion-aware temporal filter with smooth transition weights to avoid low-contrast ghosting."""
 
     def __init__(self, num_frames: int = 2, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
         self.num_frames = nearest_temporal_preset(num_frames)
         self.alpha_fast = float(alpha_fast)
-        self.delta_thresh = float(delta_thresh)
+        self.delta_thresh = max(0.5, float(delta_thresh))
         self.state = None
 
     def set_frames(self, num_frames: int):
@@ -289,19 +442,21 @@ class TemporalTempFilter:
         return 2.0 / (self.num_frames + 1.0)
 
     def update(self, temp_frame: np.ndarray) -> np.ndarray:
+        cur = temp_frame.astype(np.float32, copy=False)
         if self.num_frames <= 1:
             self.state = None
-            return temp_frame.astype(np.float32, copy=False)
+            return cur.copy()
 
-        cur = temp_frame.astype(np.float32, copy=False)
         if self.state is None or self.state.shape != cur.shape:
             self.state = cur.copy()
-            return self.state
+            return self.state.copy()
 
         diff = np.abs(cur - self.state)
-        weights = np.where(diff > self.delta_thresh, self.alpha_fast, self.alpha_static).astype(np.float32)
+        low_knee = 0.30
+        ramp = np.clip((diff - low_knee) / max(0.1, self.delta_thresh - low_knee), 0.0, 1.0)
+        weights = (self.alpha_static + (self.alpha_fast - self.alpha_static) * ramp).astype(np.float32)
         self.state = (1.0 - weights) * self.state + weights * cur
-        return self.state
+        return self.state.copy()
 
     def reset(self):
         self.state = None
@@ -310,7 +465,6 @@ class TemporalTempFilter:
 def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) -> np.ndarray:
     """
     Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius).
-    Weights combine 3x3 spatial proximity (d=3, sigmaSpace=1.0) and temperature similarity (sigmaColor).
     """
     src = temp_frame.astype(np.float32, copy=False)
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
@@ -318,11 +472,11 @@ def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) ->
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
-    parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
+    parser.add_argument("--device", type=str, default="0", help="V4L2 device index or path (e.g. 0 or /dev/video0)")
     parser.add_argument("--scale", type=int, default=4, help="Integer display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=0, help="Initial visual-only blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.0, help="Initial visual contrast alpha (default: 1.0)")
+    parser.add_argument("--contrast", type=float, default=1.0, help="Initial visual contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -331,6 +485,8 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Temporal denoise averaging frames (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     )
+    parser.add_argument("--emissivity", type=float, default=1.0, help="Target surface emissivity (0.10..1.00)")
+    parser.add_argument("--t-refl", type=float, default=25.0, help="Reflected ambient temperature in Celsius")
     parser.add_argument("--no-bilateral", action="store_true", help="Start with 3x3 bilateral filter disabled")
     parser.add_argument(
         "--bilateral-temp-sigma",
@@ -340,6 +496,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-colorbar", action="store_true", help="Start with side colorbar hidden")
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
+    parser.add_argument("--clean-snap", action="store_true", help="Also save a HUD-free PNG on snapshot")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
 
@@ -348,27 +505,45 @@ def print_terminal_help():
     print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
-    print("  LMB   : SET ANCHOR POINT A FOR DELTA-T")
-    print("  RMB   : CLEAR ANCHOR POINT A")
+    print("  LMB         : SET ANCHOR POINT A FOR DELTA-T")
+    print("  SHIFT + LMB : DRAG ROI BOX (MIN / AVG / MAX)")
+    print("  RMB         : CLEAR ANCHOR A (OR ROI IF NO ANCHOR)")
     print("================================================\n")
 
 
 # ---------------------------------------------------------------------------
-# STAGE 1: RAW DATA DECODING
+# STAGE 1 & 2: RAW DATA DECODING & EMISSIVITY CORRECTION
 # ---------------------------------------------------------------------------
 def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
     return (raw_values / 64.0) - 273.15
 
 
 def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
-    hi = thdata[..., 0].astype(np.uint16)
-    lo = thdata[..., 1].astype(np.uint16)
-    raw_frame = (lo << 8) | hi
+    # Little-endian 16-bit telemetry: byte 0 is LSB (lo), byte 1 is MSB (hi)
+    lo = thdata[..., 0].astype(np.uint16)
+    hi = thdata[..., 1].astype(np.uint16)
+    raw_frame = (hi << 8) | lo
     return raw_to_celsius(raw_frame.astype(np.float32))
 
 
+def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_refl_c: float) -> np.ndarray:
+    """
+    Applies radiometric emissivity compensation using T^4 approximation in Kelvin.
+    When emissivity >= 0.999, returns input untouched to preserve exact factory calibration.
+    """
+    eps = max(0.10, min(1.00, float(emissivity)))
+    if eps >= 0.999:
+        return apparent_c
+
+    t_app_k = np.maximum(apparent_c + 273.15, 1.0)
+    t_refl_k4 = (float(t_refl_c) + 273.15) ** 4
+    rad_obj = (np.power(t_app_k, 4) - (1.0 - eps) * t_refl_k4) / eps
+    rad_obj = np.maximum(rad_obj, 1.0)
+    return (np.power(rad_obj, 0.25) - 273.15).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
-# STAGE 4: DATA & METROLOGY CALCULATIONS (ON FILTERED TEMPERATURE MATRIX)
+# STAGE 5: DATA & METROLOGY CALCULATIONS (ON FILTERED TEMPERATURE MATRIX)
 # ---------------------------------------------------------------------------
 def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tracker: ExtremumTracker, threshold: float):
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
@@ -384,11 +559,8 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     max_row, max_col = divmod(max_idx, SENSOR_W)
     max_val_c = float(temp_frame[max_row, max_col])
 
-    show_max = max_val_c > (avg_temp + threshold)
-    show_min = min_val_c < (avg_temp - threshold)
-
-    max_state = max_tracker.update(max_col, max_row, max_val_c, show_max)
-    min_state = min_tracker.update(min_col, min_row, min_val_c, show_min)
+    max_state = max_tracker.update(max_col, max_row, max_val_c, avg_temp, threshold, mode="max")
+    min_state = min_tracker.update(min_col, min_row, min_val_c, avg_temp, threshold, mode="min")
 
     return center_temp, avg_temp, max_state, min_state, max_val_c, min_val_c
 
@@ -421,32 +593,65 @@ def compute_point_measurements(
     return anchor_temp, probe_temp, delta_temp
 
 
-def save_snapshot(outdir: str, temp_matrix: np.ndarray, visual_image: np.ndarray) -> str:
-    """Saves both the processed temperature matrix (.npy) and the rendered PNG snapshot."""
-    os.makedirs(outdir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    npy_path = os.path.join(outdir, f"TC001_{stamp}.npy")
-    png_path = os.path.join(outdir, f"TC001_{stamp}.png")
-    np.save(npy_path, temp_matrix.astype(np.float32))
-    cv2.imwrite(png_path, visual_image)
-    return time.strftime("%H:%M:%S")
+def compute_roi_measurements(temp_frame: np.ndarray, roi_sensor_rect):
+    if roi_sensor_rect is None:
+        return None
+    x0, y0, x1, y1 = roi_sensor_rect
+    x0 = max(0, min(SENSOR_W - 1, int(x0)))
+    x1 = max(x0 + 1, min(SENSOR_W, int(x1)))
+    y0 = max(0, min(SENSOR_H - 1, int(y0)))
+    y1 = max(y0 + 1, min(SENSOR_H, int(y1)))
+    patch = temp_frame[y0:y1, x0:x1]
+    if patch.size == 0:
+        return None
+    return float(np.min(patch)), float(np.mean(patch)), float(np.max(patch))
+
+
+def save_snapshot(
+    outdir: str,
+    temp_matrix: np.ndarray,
+    visual_image: np.ndarray,
+    clean_image: np.ndarray = None,
+):
+    """Saves temperature matrix (.npy) and PNG(s) with collision-safe filenames and error checking."""
+    try:
+        os.makedirs(outdir, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        suffix = ""
+        idx = 0
+        while True:
+            npy_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.npy")
+            png_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.png")
+            if not os.path.exists(npy_path) and not os.path.exists(png_path):
+                break
+            idx += 1
+            suffix = f"_{idx:02d}"
+
+        np.save(npy_path, temp_matrix.astype(np.float32))
+        if not cv2.imwrite(png_path, visual_image):
+            return False, "WRITE ERR"
+        if clean_image is not None:
+            clean_path = os.path.join(outdir, f"TC001_{stamp}{suffix}_clean.png")
+            cv2.imwrite(clean_path, clean_image)
+        return True, time.strftime("%H:%M:%S")
+    except Exception:
+        return False, "SAVE ERR"
 
 
 # ---------------------------------------------------------------------------
-# STAGE 5: VISUALIZATION & BLUR (DISPLAY ONLY, INTEGER PIXEL GRID)
+# STAGE 6: VISUALIZATION & BLUR (DISPLAY ONLY, FLOAT32 -> COLORMAP)
 # ---------------------------------------------------------------------------
-def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
-    """
-    Maps temperature matrix linearly onto [0..255] using exact colorbar bounds [t_min_int, t_max_int]
-    so every temperature has an identical color on the heatmap and on the colorbar.
-    """
+def apply_contrast_f32(norm_f32: np.ndarray, contrast: float) -> np.ndarray:
+    if abs(contrast - 1.0) <= 1e-6:
+        return norm_f32
+    return np.clip((norm_f32 - 0.5) * float(contrast) + 0.5, 0.0, 1.0)
+
+
+def temp_to_norm_f32(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
     span = float(max(1, t_max_int - t_min_int))
     norm = (temp_frame.astype(np.float32) - float(t_min_int)) / span
     norm = np.clip(norm, 0.0, 1.0)
-    if abs(contrast - 1.0) > 1e-6:
-        mid = 0.5
-        norm = np.clip((norm - mid) * float(contrast) + mid, 0.0, 1.0)
-    return np.round(norm * 255.0).astype(np.uint8)
+    return apply_contrast_f32(norm, contrast)
 
 
 def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
@@ -466,30 +671,46 @@ def render_thermal_visual(
     blur_level: int,
     colormap_idx: int,
 ):
-    """Builds the visual heatmap layer on an exact integer scale grid."""
+    """
+    Normalizes and scales in float32 before 8-bit quantization to prevent cubic banding,
+    and scales box-blur kernel size proportionally to display scale.
+    """
     int_scale = max(1, int(scale))
     out_w = SENSOR_W * int_scale
     out_h = SENSOR_H * int_scale
 
-    norm_u8 = temp_to_norm_u8(temp_frame, t_min_int, t_max_int, contrast=contrast)
+    norm_f32 = temp_to_norm_f32(temp_frame, t_min_int, t_max_int, contrast=contrast)
     if int_scale == 1:
-        gray_scaled = norm_u8
+        norm_scaled = norm_f32
     else:
-        gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+        norm_scaled = cv2.resize(norm_f32, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+        norm_scaled = np.clip(norm_scaled, 0.0, 1.0)
 
     if blur_level > 0:
-        ksize = int(blur_level) * 2 + 1
-        gray_scaled = cv2.blur(gray_scaled, (ksize, ksize))
+        half_k = max(1, int(round(float(blur_level) * int_scale * 0.5)))
+        ksize = half_k * 2 + 1
+        norm_scaled = cv2.blur(norm_scaled, (ksize, ksize))
 
-    return apply_palette(gray_scaled, colormap_idx)
+    gray_u8 = np.round(norm_scaled * 255.0).astype(np.uint8)
+    return apply_palette(gray_u8, colormap_idx)
 
 
-def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
-    os.makedirs(outdir, exist_ok=True)
+def create_video_writer(outdir: str, width: int, height: int):
+    try:
+        os.makedirs(outdir, exist_ok=True)
+    except OSError:
+        return None, None
+
     stamp = time.strftime("%Y%m%d--%H%M%S")
-    filepath = os.path.join(outdir, f"{stamp}_output.avi")
-    fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    return cv2.VideoWriter(filepath, fourcc, FPS, (int(width), int(height)))
+    candidates = [("XVID", ".avi"), ("MJPG", ".avi"), ("mp4v", ".mp4")]
+    for fourcc_str, ext in candidates:
+        filepath = os.path.join(outdir, f"{stamp}_output{ext}")
+        fourcc = cv2.VideoWriter_fourcc(*fourcc_str)
+        writer = cv2.VideoWriter(filepath, fourcc, FPS, (int(width), int(height)))
+        if writer.isOpened():
+            return writer, filepath
+        writer.release()
+    return None, None
 
 
 def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_color, thickness: int = 1):
@@ -506,13 +727,15 @@ def render_status_bar(
     cursor_temp,
     point_a_temp,
     delta_temp,
+    roi_stats=None,
+    alert_text: str = None,
 ) -> np.ndarray:
     """
     Renders a dark bottom status strip showing MIN, MAX, CENTER, CURSOR,
-    POINT A, and DELTA temperatures in Celsius.
+    POINT A, DELTA, ROI average (or system alert if present).
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
-    f_scale = 0.44 if width >= 640 else 0.36
+    f_scale = 0.44 if width >= 640 else 0.35
     thickness = 1
 
     min_str = f"MIN:{min_temp:.2f}C"
@@ -534,6 +757,11 @@ def render_status_bar(
         (pt_a_str, (0, 220, 255)),
         (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
     ]
+    if roi_stats is not None:
+        r_min, r_avg, r_max = roi_stats
+        items.append((f"ROI:{r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C", (255, 210, 120)))
+    if alert_text:
+        items = [(alert_text, (80, 80, 255))] + items
 
     (_, lh), lbase = cv2.getTextSize("MIN:00.00C", font, f_scale, thickness)
     bar_h = max(24, lh + lbase + 12)
@@ -553,18 +781,38 @@ def render_status_bar(
     return bar
 
 
+class ColorbarLutCache:
+    """Caches the rendered colorbar gradient strip for (bar_h, colormap_idx, contrast)."""
+
+    def __init__(self):
+        self._key = None
+        self._strip = None
+
+    def get_strip(self, bar_h: int, bar_w: int, colormap_idx: int, contrast: float) -> np.ndarray:
+        key = (int(bar_h), int(bar_w), int(colormap_idx), round(float(contrast), 2))
+        if key != self._key or self._strip is None:
+            grad = np.linspace(1.0, 0.0, bar_h, dtype=np.float32).reshape(bar_h, 1)
+            grad = apply_contrast_f32(grad, contrast)
+            grad_u8 = np.round(grad * 255.0).astype(np.uint8)
+            grad_gray = np.repeat(grad_u8, bar_w, axis=1)
+            self._strip, _ = apply_palette(grad_gray, colormap_idx)
+            self._key = key
+        return self._strip
+
+
 def render_colorbar_panel(
     height: int,
     colormap_idx: int,
     t_min_int: int,
     t_max_int: int,
+    contrast: float = 1.0,
+    locked: bool = False,
     anchor_temp=None,
     probe_temp=None,
+    lut_cache: ColorbarLutCache = None,
 ) -> np.ndarray:
     """
-    Renders a vertical temperature scale (Colorbar) with integer degree labels
-    every 1 C to the left of the bar, bounds from ceil(max+0.5) / floor(min-0.5),
-    and unclipped glyph vertical margins.
+    Renders a vertical temperature scale synchronized with contrast and colormap settings.
     """
     left_label_w = 44
     bar_x0 = left_label_w + 8
@@ -580,14 +828,22 @@ def render_colorbar_panel(
     panel[:, :] = (16, 16, 18)
     cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (60, 60, 66), 1)
 
-    grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
-    grad_gray = np.repeat(grad, bar_w, axis=1)
-    bar_colored, _ = apply_palette(grad_gray, colormap_idx)
+    if lut_cache is not None:
+        bar_colored = lut_cache.get_strip(bar_h, bar_w, colormap_idx, contrast)
+    else:
+        grad = np.linspace(1.0, 0.0, bar_h, dtype=np.float32).reshape(bar_h, 1)
+        grad = apply_contrast_f32(grad, contrast)
+        grad_u8 = np.round(grad * 255.0).astype(np.uint8)
+        bar_colored, _ = apply_palette(np.repeat(grad_u8, bar_w, axis=1), colormap_idx)
 
     y0 = top_pad
     y1 = y0 + bar_h
     panel[y0:y1, bar_x0 : bar_x0 + bar_w] = bar_colored
-    cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), (200, 200, 200), 1)
+    border_col = (0, 180, 255) if locked else (200, 200, 200)
+    cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), border_col, 1)
+
+    if locked:
+        cv2.putText(panel, "LOCK", (bar_x0 - 6, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 180, 255), 1, cv2.LINE_AA)
 
     span = max(1, t_max_int - t_min_int)
     font = cv2.FONT_HERSHEY_SIMPLEX
@@ -630,11 +886,23 @@ def render_colorbar_panel(
 
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
-    Draws parameters strictly in one column with generous vertical line spacing
-    and exact glyph metric alignment so top/bottom strokes of characters are never clipped.
+    Draws parameters strictly in one column with adaptive sizing so small scales (1X)
+    remain legible without overlapping rows or clipping text.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.54 if out_w >= 640 else 0.44
+    if out_w >= 640:
+        font_scale = 0.50
+        min_line_h = 22
+        pad_x, pad_y, gap_w = 12, 8, 22
+    elif out_w >= 480:
+        font_scale = 0.40
+        min_line_h = 17
+        pad_x, pad_y, gap_w = 8, 6, 14
+    else:
+        font_scale = 0.31
+        min_line_h = 11
+        pad_x, pad_y, gap_w = 5, 4, 8
+
     thickness = 1
 
     max_left_w = 0
@@ -649,11 +917,8 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
         max_ascent = max(max_ascent, lh, rh)
         max_descent = max(max_descent, lbase, rbase)
 
-    line_h = max(25 if out_w >= 640 else 20, max_ascent + max_descent + 10)
-    pad_x = 12 if out_w >= 640 else 8
-    pad_y = 10 if out_w >= 640 else 6
-    gap_w = 24 if out_w >= 640 else 14
-
+    row_pad = 6 if out_w >= 480 else 2
+    line_h = max(min_line_h, max_ascent + max_descent + row_pad)
     desired_box_w = pad_x * 2 + max_left_w + gap_w + max_right_w
     desired_box_h = pad_y * 2 + len(rows) * line_h
 
@@ -664,60 +929,151 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (70, 70, 78), 1)
 
     right_edge_x = box_w - pad_x
-    vertical_pad_in_row = max(4, (line_h - (max_ascent + max_descent)) // 2)
+    vertical_pad_in_row = max(1, (line_h - (max_ascent + max_descent)) // 2)
 
     for idx, (left_txt, right_txt, color) in enumerate(rows):
         row_top = pad_y + idx * line_h
         y_pos = int(row_top + vertical_pad_in_row + max_ascent)
-        if y_pos + max_descent + 2 >= box_h:
+        if y_pos + max_descent + 1 >= box_h:
             break
         cv2.putText(heatmap, left_txt, (pad_x, y_pos), font, font_scale, color, thickness, cv2.LINE_AA)
         if right_txt:
             (rw, _), _ = cv2.getTextSize(right_txt, font, font_scale, thickness)
-            rx = max(pad_x + max_left_w + 6, right_edge_x - rw)
+            rx = max(pad_x + max_left_w + 4, right_edge_x - rw)
             if rx + rw <= box_w - 2:
                 cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (180, 220, 255), thickness, cv2.LINE_AA)
 
 
-class DarkCanvasWidget(QtWidgets.QLabel):
-    """Integer-sized QLabel that renders BGR frames without fractional rescaling or toolbar."""
+class DarkCanvasWidget(QtWidgets.QWidget):
+    """
+    Custom canvas widget supporting exact 1:1 integer rendering in windowed mode
+    and aspect-ratio-preserving scaling with accurate mouse mapping in fullscreen mode.
+    """
 
     mouse_moved = QtCore.pyqtSignal(int, int)
     anchor_set = QtCore.pyqtSignal(int, int)
-    anchor_cleared = QtCore.pyqtSignal()
+    anchor_or_roi_cleared = QtCore.pyqtSignal()
+    roi_drag_started = QtCore.pyqtSignal(int, int)
+    roi_drag_updated = QtCore.pyqtSignal(int, int)
+    roi_drag_finished = QtCore.pyqtSignal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setStyleSheet("background-color: #0e0e10; border: none;")
-        self.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        self._pixmap = None
+        self._source_w = 0
+        self._source_h = 0
+        self._draw_rect = QtCore.QRect()
+        self._dragging_roi = False
 
-    def set_bgr_frame(self, bgr_img: np.ndarray):
+    def set_bgr_frame(self, bgr_img: np.ndarray, fullscreen: bool = False):
         h, w = bgr_img.shape[:2]
-        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-        qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format_RGB888).copy()
-        self.setPixmap(QtGui.QPixmap.fromImage(qimg))
-        self.setFixedSize(w, h)
+        self._source_w = w
+        self._source_h = h
+
+        if HAS_BGR888:
+            contig = np.ascontiguousarray(bgr_img)
+            qimg = QtGui.QImage(contig.data, w, h, w * 3, QtGui.QImage.Format_BGR888)
+        else:
+            rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+            qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format_RGB888)
+
+        self._pixmap = QtGui.QPixmap.fromImage(qimg)
+
+        if not fullscreen:
+            if self.minimumWidth() != w or self.maximumWidth() != w or self.minimumHeight() != h or self.maximumHeight() != h:
+                self.setFixedSize(w, h)
+        else:
+            if self.minimumWidth() != 0 or self.maximumWidth() != QtWidgets.QWIDGETSIZE_MAX:
+                self.setMinimumSize(0, 0)
+                self.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
+
+        self.update()
+
+    def _compute_draw_rect(self) -> QtCore.QRect:
+        if self._source_w <= 0 or self._source_h <= 0:
+            return QtCore.QRect()
+        avail_w = self.width()
+        avail_h = self.height()
+        if avail_w == self._source_w and avail_h == self._source_h:
+            return QtCore.QRect(0, 0, self._source_w, self._source_h)
+
+        scale_f = min(avail_w / float(self._source_w), avail_h / float(self._source_h))
+        draw_w = max(1, int(round(self._source_w * scale_f)))
+        draw_h = max(1, int(round(self._source_h * scale_f)))
+        draw_x = (avail_w - draw_w) // 2
+        draw_y = (avail_h - draw_h) // 2
+        return QtCore.QRect(draw_x, draw_y, draw_w, draw_h)
+
+    def _map_to_source(self, wx: int, wy: int, clamp: bool = False):
+        rect = self._draw_rect
+        if rect.isEmpty() or self._source_w <= 0 or self._source_h <= 0:
+            return None
+
+        if not clamp and not rect.contains(wx, wy):
+            return -1, -1
+
+        rel_x = (wx - rect.x()) / float(rect.width())
+        rel_y = (wy - rect.y()) / float(rect.height())
+        sx = int(math.floor(rel_x * self._source_w))
+        sy = int(math.floor(rel_y * self._source_h))
+        if clamp:
+            sx = max(0, min(self._source_w - 1, sx))
+            sy = max(0, min(self._source_h - 1, sy))
+        return sx, sy
+
+    def paintEvent(self, event: QtGui.QPaintEvent):
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor(14, 14, 16))
+        if self._pixmap is None:
+            return
+
+        self._draw_rect = self._compute_draw_rect()
+        if not self._draw_rect.isEmpty():
+            if self._draw_rect.width() != self._source_w or self._draw_rect.height() != self._source_h:
+                painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+            painter.drawPixmap(self._draw_rect, self._pixmap)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent):
-        self.mouse_moved.emit(int(event.x()), int(event.y()))
+        mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=self._dragging_roi)
+        if mapped is not None:
+            self.mouse_moved.emit(mapped[0], mapped[1])
+            if self._dragging_roi:
+                self.roi_drag_updated.emit(mapped[0], mapped[1])
         super().mouseMoveEvent(event)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent):
         if event.button() == QtCore.Qt.LeftButton:
-            self.anchor_set.emit(int(event.x()), int(event.y()))
+            if event.modifiers() & QtCore.Qt.ShiftModifier:
+                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=True)
+                if mapped is not None:
+                    self._dragging_roi = True
+                    self.roi_drag_started.emit(mapped[0], mapped[1])
+            else:
+                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=False)
+                if mapped is not None and mapped[0] >= 0:
+                    self.anchor_set.emit(mapped[0], mapped[1])
         elif event.button() == QtCore.Qt.RightButton:
-            self.anchor_cleared.emit()
+            self._dragging_roi = False
+            self.anchor_or_roi_cleared.emit()
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent):
+        if event.button() == QtCore.Qt.LeftButton and self._dragging_roi:
+            self._dragging_roi = False
+            mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=True)
+            if mapped is not None:
+                self.roi_drag_finished.emit(mapped[0], mapped[1])
+        super().mouseReleaseEvent(event)
 
 
 class ThermalMainWindow(QtWidgets.QMainWindow):
     """Dark-themed PyQt5 main window."""
 
-    def __init__(self, args: argparse.Namespace, cap: cv2.VideoCapture):
+    def __init__(self, args: argparse.Namespace, worker: CameraWorker):
         super().__init__()
         self.args = args
-        self.cap = cap
+        self.worker = worker
 
         self.setWindowTitle(WINDOW_NAME)
         self.setStyleSheet("QMainWindow { background-color: #121216; color: #e8eaf0; }")
@@ -729,15 +1085,17 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         layout.setSpacing(0)
 
         self.canvas = DarkCanvasWidget(central)
-        layout.addWidget(self.canvas, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        layout.addWidget(self.canvas)
         self.setCentralWidget(central)
 
         self.scale = max(1, min(5, int(args.scale)))
         self.colormap_idx = int(args.colormap) % len(COLORMAPS)
-        self.blur_level = max(0, int(args.blur))
+        self.blur_level = max(0, min(10, int(args.blur)))
         self.alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
         self.threshold = max(0.0, float(args.threshold))
         self.temp_frames = nearest_temporal_preset(args.temp_frames)
+        self.emissivity = max(0.10, min(1.00, round(float(args.emissivity), 2)))
+        self.t_refl = float(args.t_refl)
         self.bilateral_enabled = not args.no_bilateral
         self.bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
         self.colorbar_enabled = not args.no_colorbar
@@ -750,28 +1108,79 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.elapsed_str = "00:00:00"
         self.last_snap_str = "NONE"
 
+        self.camera_online = False
+        self.camera_status_msg = "CONNECTING TO CAMERA..."
+        self.alert_msg = None
+        self.alert_until = 0.0
+
         self.hover_pos = None
         self.anchor_sensor_pt = None
+        self.roi_sensor_rect = None
+        self._roi_drag_start = None
+        self._roi_drag_cur = None
+
         self.last_processed_temp = None
         self.last_display_img = None
+        self.last_clean_img = None
         self._last_geometry_size = None
         self._needs_recenter = True
 
-        self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-        self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-        self.scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
+        self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
+        self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
+        self.scale_bounds = ScaleBoundsController(confirm_frames=25)
         self.temp_filter = TemporalTempFilter(num_frames=self.temp_frames, alpha_fast=0.85, delta_thresh=2.5)
+        self.colorbar_cache = ColorbarLutCache()
 
         self.canvas.mouse_moved.connect(self._on_mouse_move)
         self.canvas.anchor_set.connect(self._on_anchor_set)
-        self.canvas.anchor_cleared.connect(self._on_anchor_clear)
+        self.canvas.anchor_or_roi_cleared.connect(self._on_anchor_or_roi_clear)
+        self.canvas.roi_drag_started.connect(self._on_roi_drag_start)
+        self.canvas.roi_drag_updated.connect(self._on_roi_drag_update)
+        self.canvas.roi_drag_finished.connect(self._on_roi_drag_finish)
 
-        self.timer = QtCore.QTimer(self)
-        self.timer.timeout.connect(self.process_next_frame)
-        self.timer.start(1)
+        self.worker.frame_available.connect(self.on_frame_available)
+        self.worker.status_changed.connect(self.on_camera_status)
+        self.worker.start()
+
+        # Offline status refresh timer (only draws placeholder when camera is offline)
+        self.offline_timer = QtCore.QTimer(self)
+        self.offline_timer.timeout.connect(self._render_offline_if_needed)
+        self.offline_timer.start(250)
+
+    def _set_alert(self, msg: str, duration_sec: float = 3.0):
+        self.alert_msg = msg
+        self.alert_until = time.time() + duration_sec
+
+    def _active_alert(self):
+        if not self.camera_online:
+            return self.camera_status_msg
+        if self.alert_msg and time.time() < self.alert_until:
+            return self.alert_msg
+        self.alert_msg = None
+        return None
+
+    def on_camera_status(self, online: bool, message: str):
+        self.camera_online = online
+        self.camera_status_msg = message
+        if not online:
+            self._render_offline_if_needed()
+
+    def _render_offline_if_needed(self):
+        if self.camera_online:
+            return
+        w = SENSOR_W * self.scale
+        h = SENSOR_H * self.scale
+        blank = np.zeros((h, w, 3), dtype=np.uint8)
+        blank[:, :] = (18, 18, 22)
+        draw_outlined_text(blank, self.camera_status_msg, (20, h // 2), 0.55 if w >= 640 else 0.40, (80, 120, 255), 1)
+        self._sync_window_geometry(blank)
+        self.canvas.set_bgr_frame(blank, fullscreen=self.fullscreen)
 
     def _on_mouse_move(self, x: int, y: int):
-        self.hover_pos = (int(x), int(y))
+        if x < 0 or y < 0:
+            self.hover_pos = None
+        else:
+            self.hover_pos = (int(x), int(y))
 
     def _on_anchor_set(self, x: int, y: int):
         out_w = SENSOR_W * self.scale
@@ -781,8 +1190,38 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             sy = max(0, min(SENSOR_H - 1, int(y) // self.scale))
             self.anchor_sensor_pt = (sx, sy)
 
-    def _on_anchor_clear(self):
-        self.anchor_sensor_pt = None
+    def _on_anchor_or_roi_clear(self):
+        if self.anchor_sensor_pt is not None:
+            self.anchor_sensor_pt = None
+        else:
+            self.roi_sensor_rect = None
+
+    def _display_to_sensor_clamped(self, x: int, y: int):
+        out_w = SENSOR_W * self.scale
+        out_h = SENSOR_H * self.scale
+        cx = max(0, min(out_w - 1, int(x)))
+        cy = max(0, min(out_h - 1, int(y)))
+        return cx // self.scale, cy // self.scale
+
+    def _on_roi_drag_start(self, x: int, y: int):
+        sx, sy = self._display_to_sensor_clamped(x, y)
+        self._roi_drag_start = (sx, sy)
+        self._roi_drag_cur = (sx, sy)
+
+    def _on_roi_drag_update(self, x: int, y: int):
+        if self._roi_drag_start is not None:
+            self._roi_drag_cur = self._display_to_sensor_clamped(x, y)
+
+    def _on_roi_drag_finish(self, x: int, y: int):
+        if self._roi_drag_start is not None:
+            x0, y0 = self._roi_drag_start
+            x1, y1 = self._display_to_sensor_clamped(x, y)
+            rx0, rx1 = min(x0, x1), max(x0, x1) + 1
+            ry0, ry1 = min(y0, y1), max(y0, y1) + 1
+            if (rx1 - rx0) >= 2 and (ry1 - ry0) >= 2:
+                self.roi_sensor_rect = (rx0, ry0, rx1, ry1)
+        self._roi_drag_start = None
+        self._roi_drag_cur = None
 
     def _place_window_centered(self, width: int, height: int):
         if self.fullscreen:
@@ -793,7 +1232,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             screen = self.windowHandle().screen()
 
         avail = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, 1920, 1080)
-
         frame = self.frameGeometry()
         extra_w = max(0, frame.width() - self.width())
         extra_h = max(0, frame.height() - self.height())
@@ -817,9 +1255,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.resize(w, h)
 
         def _do_recenter():
-            if self.fullscreen:
-                return
-            self._place_window_centered(w, h)
+            if not self.fullscreen:
+                self._place_window_centered(w, h)
 
         QtCore.QTimer.singleShot(40, _do_recenter)
 
@@ -847,11 +1284,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.setMinimumSize(0, 0)
             self.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
             self.showFullScreen()
+            if self.last_display_img is not None:
+                self.canvas.set_bgr_frame(self.last_display_img, fullscreen=True)
         else:
             self.showNormal()
             self._needs_recenter = True
             if self.last_display_img is not None:
                 self._sync_window_geometry(self.last_display_img)
+                self.canvas.set_bgr_frame(self.last_display_img, fullscreen=False)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent):
         action = match_qt_action(event)
@@ -886,6 +1326,16 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "TEMPNR_DOWN":
             self.temp_frames = step_temporal_frames(self.temp_frames, -1)
             self.temp_filter.set_frames(self.temp_frames)
+        elif action == "EMISS_UP":
+            self.emissivity = min(1.00, round(self.emissivity + 0.01, 2))
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
+        elif action == "EMISS_DOWN":
+            self.emissivity = max(0.10, round(self.emissivity - 0.01, 2))
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
         elif action == "BILATERAL":
             self.bilateral_enabled = not self.bilateral_enabled
             self.max_tracker.reset()
@@ -893,21 +1343,34 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale_bounds.reset()
         elif action == "COLORBAR" and not self.recording:
             self.colorbar_enabled = not self.colorbar_enabled
+        elif action == "SCALE_LOCK":
+            self.scale_bounds.set_locked(not self.scale_bounds.locked)
         elif action == "CLEAR_ANCHOR":
             self.anchor_sensor_pt = None
+        elif action == "CLEAR_ROI":
+            self.roi_sensor_rect = None
         elif action == "HUD":
             self.hud = not self.hud
         elif action == "COLORMAP":
             self.colormap_idx = (self.colormap_idx + 1) % len(COLORMAPS)
         elif action == "SNAPSHOT":
             if self.last_processed_temp is not None and self.last_display_img is not None:
-                self.last_snap_str = save_snapshot(self.args.outdir, self.last_processed_temp, self.last_display_img)
+                clean = self.last_clean_img if self.args.clean_snap else None
+                ok, snap_res = save_snapshot(self.args.outdir, self.last_processed_temp, self.last_display_img, clean)
+                self.last_snap_str = snap_res
+                if not ok:
+                    self._set_alert("SNAPSHOT WRITE ERROR")
         elif action == "REC_START" and not self.recording:
             if self.last_display_img is not None:
                 disp_h, disp_w = self.last_display_img.shape[:2]
-                self.video_writer = create_video_writer(self.args.outdir, disp_w, disp_h)
-                self.recording = True
-                self.record_start = time.time()
+                writer, _ = create_video_writer(self.args.outdir, disp_w, disp_h)
+                if writer is not None:
+                    self.video_writer = writer
+                    self.recording = True
+                    self.record_start = time.time()
+                    self.elapsed_str = "00:00:00"
+                else:
+                    self._set_alert("REC ERROR: CANNOT OPEN VIDEO WRITER")
         elif action == "REC_STOP" and self.recording:
             self.recording = False
             self.elapsed_str = "00:00:00"
@@ -919,13 +1382,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         super().keyPressEvent(event)
 
-    def process_next_frame(self):
-        if not self.cap.isOpened():
-            self.close()
-            return
-
-        ret, frame = self.cap.read()
-        if not ret or frame is None:
+    @QtCore.pyqtSlot()
+    def on_frame_available(self):
+        frame = self.worker.take_latest_frame()
+        if frame is None:
             return
 
         self.scale = max(1, min(5, int(self.scale)))
@@ -937,12 +1397,17 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         raw_temp_frame = parse_raw_temp_frame(thdata)
 
         # ===============================================================
-        # 2. TEMPNR (TEMPORAL DENOISING)
+        # 2. EMISSIVITY COMPENSATION
         # ===============================================================
-        tempnr_frame = self.temp_filter.update(raw_temp_frame)
+        emiss_temp_frame = apply_emissivity_correction(raw_temp_frame, self.emissivity, self.t_refl)
 
         # ===============================================================
-        # 3. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
+        # 3. TEMPNR (TEMPORAL DENOISING)
+        # ===============================================================
+        tempnr_frame = self.temp_filter.update(emiss_temp_frame)
+
+        # ===============================================================
+        # 4. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
         # ===============================================================
         if self.bilateral_enabled:
             processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=self.bilateral_temp_sigma)
@@ -952,7 +1417,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.last_processed_temp = processed_temp_frame
 
         # ===============================================================
-        # 4. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T)
+        # 5. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T, ROI)
         # ===============================================================
         out_w = SENSOR_W * self.scale
         out_h = SENSOR_H * self.scale
@@ -974,8 +1439,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             out_h=out_h,
         )
 
+        roi_stats = compute_roi_measurements(processed_temp_frame, self.roi_sensor_rect)
+
         # ===============================================================
-        # 5. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
+        # 6. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
         # ===============================================================
         heatmap, cmap_name = render_thermal_visual(
             processed_temp_frame,
@@ -987,7 +1454,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             colormap_idx=self.colormap_idx,
         )
 
-        label_font = 0.56 if out_w >= 640 else 0.46
+        if self.args.clean_snap:
+            self.last_clean_img = heatmap.copy()
+
+        label_font = 0.56 if out_w >= 640 else 0.44
 
         # Center crosshair and temperature
         cx, cy = out_w // 2, out_h // 2
@@ -997,26 +1467,47 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
         draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 12, cy - 12), label_font, (0, 255, 255), 1)
 
-        # Stabilized floating max / min markers
+        half_px = self.scale // 2
+
+        # Stabilized floating max / min markers (centered on sensor pixel)
         if max_state is not None:
             scol, srow, smax_c = max_state
-            mx, my = int(scol) * self.scale, int(srow) * self.scale
+            mx, my = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
             cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
             cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
             draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
 
         if min_state is not None:
             scol, srow, smin_c = min_state
-            lx, ly = int(scol) * self.scale, int(srow) * self.scale
+            lx, ly = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
             cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
             cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
             draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
+        # ROI rectangle overlay (live drag or committed)
+        active_roi = self.roi_sensor_rect
+        if self._roi_drag_start is not None and self._roi_drag_cur is not None:
+            x0, y0 = self._roi_drag_start
+            x1, y1 = self._roi_drag_cur
+            active_roi = (min(x0, x1), min(y0, y1), max(x0, x1) + 1, max(y0, y1) + 1)
+
+        if active_roi is not None:
+            rx0, ry0, rx1, ry1 = active_roi
+            px0, py0 = rx0 * self.scale, ry0 * self.scale
+            px1, py1 = rx1 * self.scale - 1, ry1 * self.scale - 1
+            cv2.rectangle(heatmap, (px0, py0), (px1, py1), (0, 0, 0), 3)
+            cv2.rectangle(heatmap, (px0, py0), (px1, py1), (255, 210, 120), 1)
+            if roi_stats is not None and self._roi_drag_start is None:
+                r_min, r_avg, r_max = roi_stats
+                roi_lbl = f"ROI {r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C"
+                lbl_y = py0 - 8 if py0 > 24 else min(out_h - 6, py1 + 16)
+                draw_outlined_text(heatmap, roi_lbl, (px0, lbl_y), label_font * 0.85, (255, 210, 120), 1)
+
         # Pinned anchor point A
         if self.anchor_sensor_pt is not None and anchor_temp is not None:
             asx, asy = self.anchor_sensor_pt
-            ax = int(asx) * self.scale + self.scale // 2
-            ay = int(asy) * self.scale + self.scale // 2
+            ax = int(asx) * self.scale + half_px
+            ay = int(asy) * self.scale + half_px
             cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
             cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
             draw_outlined_text(
@@ -1032,8 +1523,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 sign = "+" if delta_temp >= 0 else ""
                 delta_str = f"{sign}{delta_temp:.2f} C"
                 probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
-                ax = int(self.anchor_sensor_pt[0]) * self.scale + self.scale // 2
-                ay = int(self.anchor_sensor_pt[1]) * self.scale + self.scale // 2
+                ax = int(self.anchor_sensor_pt[0]) * self.scale + half_px
+                ay = int(self.anchor_sensor_pt[1]) * self.scale + half_px
                 cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
 
             p_font = label_font * 0.95
@@ -1041,6 +1532,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
             ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
             draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
+
+        if self.recording and self.video_writer is not None:
+            elapsed_sec = max(0.0, time.time() - self.record_start)
+            self.elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
 
         if self.hud:
             if self.temp_frames <= 1:
@@ -1056,6 +1551,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
                 (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
                 (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
+                (f"EMISSIVITY: {self.emissivity:.2f}", "E - Q", (80, 255, 160) if self.emissivity < 0.999 else (0, 255, 255)),
                 (f"THRESHOLD: {self.threshold:.1f} C", "S - X", (0, 255, 255)),
                 (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
                 (f"BLUR: {self.blur_level}", "A - Z", (0, 255, 255)),
@@ -1066,6 +1562,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     f"BILATERAL: {'ON' if self.bilateral_enabled else 'OFF'}",
                     "B",
                     (80, 255, 160) if self.bilateral_enabled else (0, 255, 255),
+                ),
+                (
+                    f"SCALE LOCK: {'ON' if self.scale_bounds.locked else 'OFF'}",
+                    "L",
+                    (0, 180, 255) if self.scale_bounds.locked else (0, 255, 255),
                 ),
                 (
                     f"COLORBAR: {'ON' if self.colorbar_enabled else 'OFF'}",
@@ -1080,7 +1581,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 ),
                 (f"FULLSCREEN: {'ON' if self.fullscreen else 'OFF'}", "W", (0, 255, 255)),
                 ("HUD: ON", "H", (0, 255, 255)),
-                ("QUIT", "ESC", (0, 255, 255)),
             ]
             draw_single_column_hud(heatmap, rows, out_w, out_h)
 
@@ -1090,8 +1590,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 colormap_idx=self.colormap_idx,
                 t_min_int=scale_min_int,
                 t_max_int=scale_max_int,
+                contrast=self.alpha,
+                locked=self.scale_bounds.locked,
                 anchor_temp=anchor_temp,
                 probe_temp=probe_temp,
+                lut_cache=self.colorbar_cache,
             )
             main_scene = np.hstack([heatmap, bar_panel])
         else:
@@ -1107,25 +1610,26 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             cursor_temp=probe_temp,
             point_a_temp=anchor_temp,
             delta_temp=delta_temp,
+            roi_stats=roi_stats,
+            alert_text=self._active_alert(),
         )
         display_img = np.vstack([main_scene, status_bar])
         self.last_display_img = display_img
 
         self._sync_window_geometry(display_img)
-        self.canvas.set_bgr_frame(display_img)
+        self.canvas.set_bgr_frame(display_img, fullscreen=self.fullscreen)
 
-        if self.recording and self.video_writer is not None:
-            elapsed_sec = max(0.0, time.time() - self.record_start)
-            self.elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
+        if self.recording and self.video_writer is not None and self.video_writer.isOpened():
             self.video_writer.write(display_img)
 
     def closeEvent(self, event: QtGui.QCloseEvent):
-        self.timer.stop()
+        self.offline_timer.stop()
         if self.video_writer is not None:
             self.video_writer.release()
             self.video_writer = None
-        if self.cap is not None and self.cap.isOpened():
-            self.cap.release()
+        if self.worker is not None and self.worker.isRunning():
+            self.worker.requestInterruption()
+            self.worker.wait(1500)
         super().closeEvent(event)
 
 
@@ -1133,19 +1637,13 @@ def main() -> int:
     args = parse_args()
     print_terminal_help()
 
-    cap = cv2.VideoCapture(f"/dev/video{args.device}", cv2.CAP_V4L)
-    if not cap.isOpened():
-        print(f"Error: cannot open /dev/video{args.device}")
-        return 1
-
-    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
+    device_source = resolve_video_device(args.device)
     app = QtWidgets.QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setPalette(build_dark_palette())
 
-    window = ThermalMainWindow(args, cap)
+    worker = CameraWorker(device_source)
+    window = ThermalMainWindow(args, worker)
     window.show()
     return app.exec_()
 
