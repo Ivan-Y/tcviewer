@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
-using standard OpenCV HighGUI + NumPy (no PyQt5 or tkinter required), with window centering
-on scale changes and bottom temperature status strip.
+with a native PyQt5 dark-theme window (no toolbar, no RGB status strip,
+and automatic window centering on every scale change).
 
 Strict processing pipeline:
   1. RAW data     : 16-bit telemetry -> Celsius float32 matrix
@@ -11,15 +11,17 @@ Strict processing pipeline:
   4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
                     hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
   5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur,
-                    bottom temperature status bar, and crisp HUD overlays
+                    dark theme status bar, and crisp HUD overlays
 """
 
 import argparse
 import math
 import os
+import sys
 import time
 import cv2
 import numpy as np
+from PyQt5 import QtCore, QtGui, QtWidgets
 
 
 COLORMAPS = [
@@ -64,7 +66,7 @@ PHYSICAL_KEY_GROUPS = {
     "REC_START": {ord("r"), ord("R"), ord("к"), ord("К")},
     "REC_STOP": {ord("o"), ord("O"), ord("щ"), ord("Щ")},
     "FULLSCREEN": {ord("w"), ord("W"), ord("ц"), ord("Ц")},
-    "QUIT": {27, 0xFF1B},  # ESC / X11 XK_Escape
+    "QUIT": {27, QtCore.Qt.Key_Escape},
 }
 
 KEYBINDINGS_LINES = [
@@ -85,45 +87,50 @@ KEYBINDINGS_LINES = [
 ]
 
 
-def match_action(raw_key: int):
-    if raw_key < 0:
-        return None
-    candidates = {raw_key, raw_key & 0xFF, raw_key & 0xFFFF}
+def build_dark_palette() -> QtGui.QPalette:
+    palette = QtGui.QPalette()
+    bg = QtGui.QColor(18, 18, 22)
+    panel = QtGui.QColor(26, 26, 32)
+    text = QtGui.QColor(232, 234, 240)
+    disabled = QtGui.QColor(120, 124, 134)
+    highlight = QtGui.QColor(52, 108, 168)
+
+    palette.setColor(QtGui.QPalette.Window, bg)
+    palette.setColor(QtGui.QPalette.WindowText, text)
+    palette.setColor(QtGui.QPalette.Base, panel)
+    palette.setColor(QtGui.QPalette.AlternateBase, bg)
+    palette.setColor(QtGui.QPalette.ToolTipBase, panel)
+    palette.setColor(QtGui.QPalette.ToolTipText, text)
+    palette.setColor(QtGui.QPalette.Text, text)
+    palette.setColor(QtGui.QPalette.Button, panel)
+    palette.setColor(QtGui.QPalette.ButtonText, text)
+    palette.setColor(QtGui.QPalette.BrightText, QtGui.QColor(255, 90, 90))
+    palette.setColor(QtGui.QPalette.Link, QtGui.QColor(110, 180, 255))
+    palette.setColor(QtGui.QPalette.Highlight, highlight)
+    palette.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor(255, 255, 255))
+
+    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.WindowText, disabled)
+    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.Text, disabled)
+    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText, disabled)
+    return palette
+
+
+def match_qt_action(event: QtGui.QKeyEvent):
+    key_code = int(event.key())
+    if key_code in PHYSICAL_KEY_GROUPS["QUIT"]:
+        return "QUIT"
+
+    candidates = set()
+    if 0 <= key_code <= 0x10FFFF:
+        candidates.add(key_code)
+    text = event.text() or ""
+    for ch in text:
+        candidates.add(ord(ch))
+
     for action, codes in PHYSICAL_KEY_GROUPS.items():
         if candidates & codes:
             return action
     return None
-
-
-def get_screen_size():
-    """Returns (screen_w, screen_h) via xrandr/xdpyinfo if available, else sensible default."""
-    try:
-        out = os.popen("xrandr --current 2>/dev/null | grep '\\*'").read().strip()
-        if out:
-            res = out.split()[0]
-            w_str, h_str = res.split("x")
-            return int(w_str), int(h_str)
-    except Exception:
-        pass
-    try:
-        out = os.popen("xdpyinfo 2>/dev/null | grep dimensions").read()
-        if "dimensions:" in out:
-            res = out.split("dimensions:")[1].strip().split()[0]
-            w_str, h_str = res.split("x")
-            return int(w_str), int(h_str)
-    except Exception:
-        pass
-    return 1920, 1080
-
-
-def center_cv_window(win_name: str, width: int, height: int):
-    screen_w, screen_h = get_screen_size()
-    pos_x = max(0, (screen_w - int(width)) // 2)
-    pos_y = max(0, (screen_h - int(height)) // 2)
-    try:
-        cv2.moveWindow(win_name, pos_x, pos_y)
-    except Exception:
-        pass
 
 
 def nearest_temporal_preset(value: int) -> int:
@@ -672,52 +679,464 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
                 cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (180, 220, 255), thickness, cv2.LINE_AA)
 
 
+class DarkCanvasWidget(QtWidgets.QLabel):
+    """Integer-sized QLabel that renders BGR frames without fractional rescaling or toolbar."""
+
+    mouse_moved = QtCore.pyqtSignal(int, int)
+    anchor_set = QtCore.pyqtSignal(int, int)
+    anchor_cleared = QtCore.pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMouseTracking(True)
+        self.setStyleSheet("background-color: #0e0e10; border: none;")
+        self.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+
+    def set_bgr_frame(self, bgr_img: np.ndarray):
+        h, w = bgr_img.shape[:2]
+        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
+        qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format_RGB888).copy()
+        self.setPixmap(QtGui.QPixmap.fromImage(qimg))
+        self.setFixedSize(w, h)
+
+    def mouseMoveEvent(self, event: QtGui.QMouseEvent):
+        self.mouse_moved.emit(int(event.x()), int(event.y()))
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent):
+        if event.button() == QtCore.Qt.LeftButton:
+            self.anchor_set.emit(int(event.x()), int(event.y()))
+        elif event.button() == QtCore.Qt.RightButton:
+            self.anchor_cleared.emit()
+        super().mousePressEvent(event)
+
+
+class ThermalMainWindow(QtWidgets.QMainWindow):
+    """Dark-themed PyQt5 main window with automatic centering on scale changes."""
+
+    def __init__(self, args: argparse.Namespace, cap: cv2.VideoCapture):
+        super().__init__()
+        self.args = args
+        self.cap = cap
+
+        self.setWindowTitle(WINDOW_NAME)
+        self.setStyleSheet("QMainWindow { background-color: #121216; color: #e8eaf0; }")
+
+        central = QtWidgets.QWidget(self)
+        central.setStyleSheet("background-color: #121216;")
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.canvas = DarkCanvasWidget(central)
+        layout.addWidget(self.canvas, 0, QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        self.setCentralWidget(central)
+
+        self.scale = max(1, min(5, int(args.scale)))
+        self.colormap_idx = int(args.colormap) % len(COLORMAPS)
+        self.blur_level = max(0, int(args.blur))
+        self.alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
+        self.threshold = max(0.0, float(args.threshold))
+        self.temp_frames = nearest_temporal_preset(args.temp_frames)
+        self.bilateral_enabled = not args.no_bilateral
+        self.bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
+        self.colorbar_enabled = not args.no_colorbar
+        self.hud = not args.no_hud
+
+        self.fullscreen = False
+        self.recording = False
+        self.video_writer = None
+        self.record_start = 0.0
+        self.elapsed_str = "00:00:00"
+        self.last_snap_str = "NONE"
+
+        self.hover_pos = None
+        self.anchor_sensor_pt = None
+        self.last_processed_temp = None
+        self.last_display_img = None
+        self._last_geometry_size = None
+        self._needs_recenter = True
+
+        self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+        self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+        self.scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
+        self.temp_filter = TemporalTempFilter(num_frames=self.temp_frames, alpha_fast=0.85, delta_thresh=2.5)
+
+        self.canvas.mouse_moved.connect(self._on_mouse_move)
+        self.canvas.anchor_set.connect(self._on_anchor_set)
+        self.canvas.anchor_cleared.connect(self._on_anchor_clear)
+
+        self.timer = QtCore.QTimer(self)
+        self.timer.timeout.connect(self.process_next_frame)
+        self.timer.start(1)
+
+    def _on_mouse_move(self, x: int, y: int):
+        self.hover_pos = (int(x), int(y))
+
+    def _on_anchor_set(self, x: int, y: int):
+        out_w = SENSOR_W * self.scale
+        out_h = SENSOR_H * self.scale
+        if 0 <= x < out_w and 0 <= y < out_h:
+            sx = max(0, min(SENSOR_W - 1, int(x) // self.scale))
+            sy = max(0, min(SENSOR_H - 1, int(y) // self.scale))
+            self.anchor_sensor_pt = (sx, sy)
+
+    def _on_anchor_clear(self):
+        self.anchor_sensor_pt = None
+
+    def _center_window(self, width: int, height: int):
+        if self.fullscreen:
+            return
+        app = QtWidgets.QApplication.instance()
+        screen = None
+        if app is not None:
+            screen = app.screenAt(self.frameGeometry().center()) or app.primaryScreen()
+
+        avail = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, 1920, 1080)
+
+        frame = self.frameGeometry()
+        extra_w = max(0, frame.width() - self.width())
+        extra_h = max(0, frame.height() - self.height())
+
+        full_w = int(width) + extra_w
+        full_h = int(height) + extra_h
+
+        pos_x = avail.x() + max(0, (avail.width() - full_w) // 2)
+        pos_y = avail.y() + max(0, (avail.height() - full_h) // 2)
+
+        self.move(int(pos_x), int(pos_y))
+
+        # Резервный перенос через wmctrl/xdotool на случай, если WM игнорирует Qt move()
+        win_id = int(self.winId())
+        if win_id > 0:
+            QtCore.QProcess.startDetached(
+                "wmctrl", ["-i", "-r", str(win_id), "-e", f"0,{int(pos_x)},{int(pos_y)},-1,-1"]
+            )
+
+    def _schedule_recenter(self, width: int, height: int):
+        if self.fullscreen:
+            return
+        QtCore.QTimer.singleShot(30, lambda cw=width, ch=height: self._center_window(cw, ch))
+
+    def _sync_window_geometry(self, display_img: np.ndarray):
+        if self.fullscreen:
+            return
+        h, w = display_img.shape[:2]
+        size_changed = (w, h) != self._last_geometry_size
+        if size_changed:
+            self.canvas.setFixedSize(w, h)
+            self.setMinimumSize(w, h)
+            self.setMaximumSize(w, h)
+            self.resize(w, h)
+            self._last_geometry_size = (w, h)
+
+        if self._needs_recenter or size_changed:
+            self._needs_recenter = False
+            self._schedule_recenter(w, h)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent):
+        super().resizeEvent(event)
+        if not self.fullscreen and self._last_geometry_size is not None:
+            w, h = self._last_geometry_size
+            QtCore.QTimer.singleShot(0, lambda cw=w, ch=h: self._center_window(cw, ch))
+            
+    def _set_scale(self, new_scale: int):
+        clamped = int(max(1, min(5, new_scale)))
+        if clamped != self.scale:
+            self.scale = clamped
+            self._needs_recenter = True
+
+    def toggle_fullscreen(self):
+        self.fullscreen = not self.fullscreen
+        if self.fullscreen:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
+            self.showFullScreen()
+        else:
+            self.showNormal()
+            self._needs_recenter = True
+            if self.last_display_img is not None:
+                self._sync_window_geometry(self.last_display_img)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent):
+        action = match_qt_action(event)
+        if action == "QUIT":
+            self.close()
+            return
+        elif action == "BLUR_UP":
+            self.blur_level = min(10, self.blur_level + 1)
+        elif action == "BLUR_DOWN":
+            self.blur_level = max(0, self.blur_level - 1)
+        elif action == "THRESH_UP":
+            self.threshold = round(self.threshold + 0.5, 1)
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
+        elif action == "THRESH_DOWN":
+            self.threshold = max(0.0, round(self.threshold - 0.5, 1))
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
+        elif action == "SCALE_UP" and not self.recording:
+            self._set_scale(self.scale + 1)
+        elif action == "SCALE_DOWN" and not self.recording:
+            self._set_scale(self.scale - 1)
+        elif action == "CONTRAST_UP":
+            self.alpha = min(3.0, round(self.alpha + 0.1, 1))
+        elif action == "CONTRAST_DOWN":
+            self.alpha = max(0.1, round(self.alpha - 0.1, 1))
+        elif action == "TEMPNR_UP":
+            self.temp_frames = step_temporal_frames(self.temp_frames, +1)
+            self.temp_filter.set_frames(self.temp_frames)
+        elif action == "TEMPNR_DOWN":
+            self.temp_frames = step_temporal_frames(self.temp_frames, -1)
+            self.temp_filter.set_frames(self.temp_frames)
+        elif action == "BILATERAL":
+            self.bilateral_enabled = not self.bilateral_enabled
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
+        elif action == "COLORBAR" and not self.recording:
+            self.colorbar_enabled = not self.colorbar_enabled
+        elif action == "CLEAR_ANCHOR":
+            self.anchor_sensor_pt = None
+        elif action == "HUD":
+            self.hud = not self.hud
+        elif action == "COLORMAP":
+            self.colormap_idx = (self.colormap_idx + 1) % len(COLORMAPS)
+        elif action == "SNAPSHOT":
+            if self.last_processed_temp is not None and self.last_display_img is not None:
+                self.last_snap_str = save_snapshot(self.args.outdir, self.last_processed_temp, self.last_display_img)
+        elif action == "REC_START" and not self.recording:
+            if self.last_display_img is not None:
+                disp_h, disp_w = self.last_display_img.shape[:2]
+                self.video_writer = create_video_writer(self.args.outdir, disp_w, disp_h)
+                self.recording = True
+                self.record_start = time.time()
+        elif action == "REC_STOP" and self.recording:
+            self.recording = False
+            self.elapsed_str = "00:00:00"
+            if self.video_writer is not None:
+                self.video_writer.release()
+                self.video_writer = None
+        elif action == "FULLSCREEN":
+            self.toggle_fullscreen()
+
+        super().keyPressEvent(event)
+
+    def process_next_frame(self):
+        if not self.cap.isOpened():
+            self.close()
+            return
+
+        ret, frame = self.cap.read()
+        if not ret or frame is None:
+            return
+
+        self.scale = max(1, min(5, int(self.scale)))
+
+        # ===============================================================
+        # 1. RAW DATA
+        # ===============================================================
+        _, thdata = np.array_split(frame, 2)
+        raw_temp_frame = parse_raw_temp_frame(thdata)
+
+        # ===============================================================
+        # 2. TEMPNR (TEMPORAL DENOISING)
+        # ===============================================================
+        tempnr_frame = self.temp_filter.update(raw_temp_frame)
+
+        # ===============================================================
+        # 3. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
+        # ===============================================================
+        if self.bilateral_enabled:
+            processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=self.bilateral_temp_sigma)
+        else:
+            processed_temp_frame = tempnr_frame
+
+        self.last_processed_temp = processed_temp_frame
+
+        # ===============================================================
+        # 4. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T)
+        # ===============================================================
+        out_w = SENSOR_W * self.scale
+        out_h = SENSOR_H * self.scale
+
+        center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
+            processed_temp_frame, self.max_tracker, self.min_tracker, self.threshold
+        )
+
+        scale_min_int, scale_max_int = self.scale_bounds.update(
+            max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
+        )
+
+        anchor_temp, probe_temp, delta_temp = compute_point_measurements(
+            processed_temp_frame,
+            anchor_sensor_pt=self.anchor_sensor_pt,
+            hover_pos=self.hover_pos,
+            scale=self.scale,
+            out_w=out_w,
+            out_h=out_h,
+        )
+
+        # ===============================================================
+        # 5. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
+        # ===============================================================
+        heatmap, cmap_name = render_thermal_visual(
+            processed_temp_frame,
+            t_min_int=scale_min_int,
+            t_max_int=scale_max_int,
+            contrast=self.alpha,
+            scale=self.scale,
+            blur_level=self.blur_level,
+            colormap_idx=self.colormap_idx,
+        )
+
+        label_font = 0.56 if out_w >= 640 else 0.46
+
+        # Center crosshair and temperature
+        cx, cy = out_w // 2, out_h // 2
+        cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (255, 255, 255), 2)
+        cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (255, 255, 255), 2)
+        cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (0, 0, 0), 1)
+        cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
+        draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 12, cy - 12), label_font, (0, 255, 255), 1)
+
+        # Stabilized floating max / min markers
+        if max_state is not None:
+            scol, srow, smax_c = max_state
+            mx, my = int(scol) * self.scale, int(srow) * self.scale
+            cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
+            cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
+            draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
+
+        if min_state is not None:
+            scol, srow, smin_c = min_state
+            lx, ly = int(scol) * self.scale, int(srow) * self.scale
+            cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
+            cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
+            draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
+
+        # Pinned anchor point A
+        if self.anchor_sensor_pt is not None and anchor_temp is not None:
+            asx, asy = self.anchor_sensor_pt
+            ax = int(asx) * self.scale + self.scale // 2
+            ay = int(asy) * self.scale + self.scale // 2
+            cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
+            cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
+            draw_outlined_text(
+                heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1
+            )
+
+        # Cursor probe P and Delta-T line
+        delta_str = "N/A"
+        if self.hover_pos is not None and probe_temp is not None:
+            hx, hy = int(self.hover_pos[0]), int(self.hover_pos[1])
+            probe_label = f"P: {probe_temp:.2f} C"
+            if delta_temp is not None and self.anchor_sensor_pt is not None:
+                sign = "+" if delta_temp >= 0 else ""
+                delta_str = f"{sign}{delta_temp:.2f} C"
+                probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
+                ax = int(self.anchor_sensor_pt[0]) * self.scale + self.scale // 2
+                ay = int(self.anchor_sensor_pt[1]) * self.scale + self.scale // 2
+                cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
+
+            p_font = label_font * 0.95
+            (tw, th), base = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
+            tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
+            ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
+            draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
+
+        if self.hud:
+            if self.temp_frames <= 1:
+                tempnr_label = "TEMPNR: OFF (1F)"
+                tempnr_color = (0, 255, 255)
+            else:
+                sec_val = self.temp_frames / FPS
+                tempnr_label = f"TEMPNR: {self.temp_frames}F ({sec_val:.2f}S)"
+                tempnr_color = (80, 255, 160)
+
+            anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
+            rows = [
+                (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
+                (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
+                (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
+                (f"THRESHOLD: {self.threshold:.1f} C", "S - X", (0, 255, 255)),
+                (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
+                (f"BLUR: {self.blur_level}", "A - Z", (0, 255, 255)),
+                (f"SCALE: {self.scale}X", "D - C", (0, 255, 255)),
+                (f"CONTRAST: {self.alpha:.1f}", "F - V", (0, 255, 255)),
+                (tempnr_label, "T - Y", tempnr_color),
+                (
+                    f"BILATERAL: {'ON' if self.bilateral_enabled else 'OFF'}",
+                    "B",
+                    (80, 255, 160) if self.bilateral_enabled else (0, 255, 255),
+                ),
+                (
+                    f"COLORBAR: {'ON' if self.colorbar_enabled else 'OFF'}",
+                    "K",
+                    (80, 255, 160) if self.colorbar_enabled else (0, 255, 255),
+                ),
+                (f"SNAPSHOT: {self.last_snap_str}", "P", (0, 255, 255)),
+                (
+                    f"RECORDING: {self.elapsed_str}",
+                    "R - O",
+                    (40, 40, 255) if self.recording else (200, 200, 200),
+                ),
+                (f"FULLSCREEN: {'ON' if self.fullscreen else 'OFF'}", "W", (0, 255, 255)),
+                ("HUD: ON", "H", (0, 255, 255)),
+                ("QUIT", "ESC", (0, 255, 255)),
+            ]
+            draw_single_column_hud(heatmap, rows, out_w, out_h)
+
+        if self.colorbar_enabled:
+            bar_panel = render_colorbar_panel(
+                out_h,
+                colormap_idx=self.colormap_idx,
+                t_min_int=scale_min_int,
+                t_max_int=scale_max_int,
+                anchor_temp=anchor_temp,
+                probe_temp=probe_temp,
+            )
+            main_scene = np.hstack([heatmap, bar_panel])
+        else:
+            main_scene = heatmap
+
+        disp_min = float(min_state[2]) if min_state is not None else float(frame_min_c)
+        disp_max = float(max_state[2]) if max_state is not None else float(frame_max_c)
+        status_bar = render_status_bar(
+            width=main_scene.shape[1],
+            min_temp=disp_min,
+            max_temp=disp_max,
+            center_temp=center_temp,
+            cursor_temp=probe_temp,
+            point_a_temp=anchor_temp,
+            delta_temp=delta_temp,
+        )
+        display_img = np.vstack([main_scene, status_bar])
+        self.last_display_img = display_img
+
+        self._sync_window_geometry(display_img)
+        self.canvas.set_bgr_frame(display_img)
+
+        if self.recording and self.video_writer is not None:
+            elapsed_sec = max(0.0, time.time() - self.record_start)
+            self.elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
+            self.video_writer.write(display_img)
+
+    def closeEvent(self, event: QtGui.QCloseEvent):
+        self.timer.stop()
+        if self.video_writer is not None:
+            self.video_writer.release()
+            self.video_writer = None
+        if self.cap is not None and self.cap.isOpened():
+            self.cap.release()
+        super().closeEvent(event)
+
+
 def main() -> int:
     args = parse_args()
     print_terminal_help()
-
-    scale = max(1, min(5, int(args.scale)))
-    colormap_idx = int(args.colormap) % len(COLORMAPS)
-    blur_level = max(0, int(args.blur))
-    alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
-    threshold = max(0.0, float(args.threshold))
-    temp_frames = nearest_temporal_preset(args.temp_frames)
-    bilateral_enabled = not args.no_bilateral
-    bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
-    colorbar_enabled = not args.no_colorbar
-    hud = not args.no_hud
-
-    fullscreen = False
-    recording = False
-    video_writer = None
-    record_start = 0.0
-    elapsed_str = "00:00:00"
-    last_snap_str = "NONE"
-
-    hover_pos = None
-    anchor_sensor_pt = None
-    needs_recenter = True
-    last_win_size = None
-
-    max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-    min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-    scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
-    temp_filter = TemporalTempFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=2.5)
-
-    def on_mouse(event, x, y, flags, param):
-        nonlocal hover_pos, anchor_sensor_pt
-        cur_scale = int(param["scale"])
-        if event == cv2.EVENT_MOUSEMOVE:
-            hover_pos = (int(x), int(y))
-        elif event == cv2.EVENT_LBUTTONDOWN:
-            if 0 <= x < SENSOR_W * cur_scale and 0 <= y < SENSOR_H * cur_scale:
-                sx = max(0, min(SENSOR_W - 1, int(x) // cur_scale))
-                sy = max(0, min(SENSOR_H - 1, int(y) // cur_scale))
-                anchor_sensor_pt = (sx, sy)
-        elif event == cv2.EVENT_RBUTTONDOWN:
-            anchor_sensor_pt = None
-
-    mouse_state = {"scale": scale}
 
     cap = cv2.VideoCapture(f"/dev/video{args.device}", cv2.CAP_V4L)
     if not cap.isOpened():
@@ -727,285 +1146,13 @@ def main() -> int:
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
+    app = QtWidgets.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setPalette(build_dark_palette())
 
-    try:
-        while cap.isOpened():
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                time.sleep(0.01)
-                continue
-
-            scale = max(1, min(5, int(scale)))
-            mouse_state["scale"] = scale
-
-            # ===============================================================
-            # 1. RAW DATA
-            # ===============================================================
-            _, thdata = np.array_split(frame, 2)
-            raw_temp_frame = parse_raw_temp_frame(thdata)
-
-            # ===============================================================
-            # 2. TEMPNR (TEMPORAL DENOISING)
-            # ===============================================================
-            tempnr_frame = temp_filter.update(raw_temp_frame)
-
-            # ===============================================================
-            # 3. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
-            # ===============================================================
-            if bilateral_enabled:
-                processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=bilateral_temp_sigma)
-            else:
-                processed_temp_frame = tempnr_frame
-
-            # ===============================================================
-            # 4. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T)
-            # ===============================================================
-            out_w = SENSOR_W * scale
-            out_h = SENSOR_H * scale
-
-            center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
-                processed_temp_frame, max_tracker, min_tracker, threshold
-            )
-
-            scale_min_int, scale_max_int = scale_bounds.update(
-                max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
-            )
-
-            anchor_temp, probe_temp, delta_temp = compute_point_measurements(
-                processed_temp_frame,
-                anchor_sensor_pt=anchor_sensor_pt,
-                hover_pos=hover_pos,
-                scale=scale,
-                out_w=out_w,
-                out_h=out_h,
-            )
-
-            # ===============================================================
-            # 5. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
-            # ===============================================================
-            heatmap, cmap_name = render_thermal_visual(
-                processed_temp_frame,
-                t_min_int=scale_min_int,
-                t_max_int=scale_max_int,
-                contrast=alpha,
-                scale=scale,
-                blur_level=blur_level,
-                colormap_idx=colormap_idx,
-            )
-
-            label_font = 0.56 if out_w >= 640 else 0.46
-
-            # Center crosshair and temperature
-            cx, cy = out_w // 2, out_h // 2
-            cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (255, 255, 255), 2)
-            cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (255, 255, 255), 2)
-            cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (0, 0, 0), 1)
-            cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
-            draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 12, cy - 12), label_font, (0, 255, 255), 1)
-
-            # Stabilized floating max / min markers
-            if max_state is not None:
-                scol, srow, smax_c = max_state
-                mx, my = int(scol) * scale, int(srow) * scale
-                cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
-                cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
-                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
-
-            if min_state is not None:
-                scol, srow, smin_c = min_state
-                lx, ly = int(scol) * scale, int(srow) * scale
-                cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
-                cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
-                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
-
-            # Pinned anchor point A
-            if anchor_sensor_pt is not None and anchor_temp is not None:
-                asx, asy = anchor_sensor_pt
-                ax = int(asx) * scale + scale // 2
-                ay = int(asy) * scale + scale // 2
-                cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
-                cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
-                draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1)
-
-            # Cursor probe P and Delta-T line
-            delta_str = "N/A"
-            if hover_pos is not None and probe_temp is not None:
-                hx, hy = int(hover_pos[0]), int(hover_pos[1])
-                probe_label = f"P: {probe_temp:.2f} C"
-                if delta_temp is not None and anchor_sensor_pt is not None:
-                    sign = "+" if delta_temp >= 0 else ""
-                    delta_str = f"{sign}{delta_temp:.2f} C"
-                    probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
-                    ax = int(anchor_sensor_pt[0]) * scale + scale // 2
-                    ay = int(anchor_sensor_pt[1]) * scale + scale // 2
-                    cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
-
-                p_font = label_font * 0.95
-                (tw, th), base = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
-                tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
-                ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
-                draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
-
-            if hud:
-                if temp_frames <= 1:
-                    tempnr_label = "TEMPNR: OFF (1F)"
-                    tempnr_color = (0, 255, 255)
-                else:
-                    sec_val = temp_frames / FPS
-                    tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.2f}S)"
-                    tempnr_color = (80, 255, 160)
-
-                anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
-                rows = [
-                    (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
-                    (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
-                    (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
-                    (f"THRESHOLD: {threshold:.1f} C", "S - X", (0, 255, 255)),
-                    (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
-                    (f"BLUR: {blur_level}", "A - Z", (0, 255, 255)),
-                    (f"SCALE: {scale}X", "D - C", (0, 255, 255)),
-                    (f"CONTRAST: {alpha:.1f}", "F - V", (0, 255, 255)),
-                    (tempnr_label, "T - Y", tempnr_color),
-                    (
-                        f"BILATERAL: {'ON' if bilateral_enabled else 'OFF'}",
-                        "B",
-                        (80, 255, 160) if bilateral_enabled else (0, 255, 255),
-                    ),
-                    (
-                        f"COLORBAR: {'ON' if colorbar_enabled else 'OFF'}",
-                        "K",
-                        (80, 255, 160) if colorbar_enabled else (0, 255, 255),
-                    ),
-                    (f"SNAPSHOT: {last_snap_str}", "P", (0, 255, 255)),
-                    (f"RECORDING: {elapsed_str}", "R - O", (40, 40, 255) if recording else (200, 200, 200)),
-                    (f"FULLSCREEN: {'ON' if fullscreen else 'OFF'}", "W", (0, 255, 255)),
-                    ("HUD: ON", "H", (0, 255, 255)),
-                    ("QUIT", "ESC", (0, 255, 255)),
-                ]
-                draw_single_column_hud(heatmap, rows, out_w, out_h)
-
-            if colorbar_enabled:
-                bar_panel = render_colorbar_panel(
-                    out_h,
-                    colormap_idx=colormap_idx,
-                    t_min_int=scale_min_int,
-                    t_max_int=scale_max_int,
-                    anchor_temp=anchor_temp,
-                    probe_temp=probe_temp,
-                )
-                main_scene = np.hstack([heatmap, bar_panel])
-            else:
-                main_scene = heatmap
-
-            disp_min = float(min_state[2]) if min_state is not None else float(frame_min_c)
-            disp_max = float(max_state[2]) if max_state is not None else float(frame_max_c)
-            status_bar = render_status_bar(
-                width=main_scene.shape[1],
-                min_temp=disp_min,
-                max_temp=disp_max,
-                center_temp=center_temp,
-                cursor_temp=probe_temp,
-                point_a_temp=anchor_temp,
-                delta_temp=delta_temp,
-            )
-            display_img = np.vstack([main_scene, status_bar])
-
-            cv2.imshow(WINDOW_NAME, display_img)
-
-            disp_h, disp_w = display_img.shape[:2]
-            if not fullscreen and (needs_recenter or last_win_size != (disp_w, disp_h)):
-                center_cv_window(WINDOW_NAME, disp_w, disp_h)
-                last_win_size = (disp_w, disp_h)
-                needs_recenter = False
-
-            if recording and video_writer is not None:
-                elapsed_sec = max(0.0, time.time() - record_start)
-                elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
-                video_writer.write(display_img)
-
-            raw_key = cv2.waitKeyEx(1)
-            action = match_action(raw_key)
-
-            if action == "QUIT":
-                break
-            elif action == "BLUR_UP":
-                blur_level = min(10, blur_level + 1)
-            elif action == "BLUR_DOWN":
-                blur_level = max(0, blur_level - 1)
-            elif action == "THRESH_UP":
-                threshold = round(threshold + 0.5, 1)
-                max_tracker.reset()
-                min_tracker.reset()
-                scale_bounds.reset()
-            elif action == "THRESH_DOWN":
-                threshold = max(0.0, round(threshold - 0.5, 1))
-                max_tracker.reset()
-                min_tracker.reset()
-                scale_bounds.reset()
-            elif action == "SCALE_UP" and not recording:
-                new_scale = int(min(5, scale + 1))
-                if new_scale != scale:
-                    scale = new_scale
-                    needs_recenter = True
-            elif action == "SCALE_DOWN" and not recording:
-                new_scale = int(max(1, scale - 1))
-                if new_scale != scale:
-                    scale = new_scale
-                    needs_recenter = True
-            elif action == "CONTRAST_UP":
-                alpha = min(3.0, round(alpha + 0.1, 1))
-            elif action == "CONTRAST_DOWN":
-                alpha = max(0.1, round(alpha - 0.1, 1))
-            elif action == "TEMPNR_UP":
-                temp_frames = step_temporal_frames(temp_frames, +1)
-                temp_filter.set_frames(temp_frames)
-            elif action == "TEMPNR_DOWN":
-                temp_frames = step_temporal_frames(temp_frames, -1)
-                temp_filter.set_frames(temp_frames)
-            elif action == "BILATERAL":
-                bilateral_enabled = not bilateral_enabled
-                max_tracker.reset()
-                min_tracker.reset()
-                scale_bounds.reset()
-            elif action == "COLORBAR" and not recording:
-                colorbar_enabled = not colorbar_enabled
-            elif action == "CLEAR_ANCHOR":
-                anchor_sensor_pt = None
-            elif action == "HUD":
-                hud = not hud
-            elif action == "COLORMAP":
-                colormap_idx = (colormap_idx + 1) % len(COLORMAPS)
-            elif action == "SNAPSHOT":
-                last_snap_str = save_snapshot(args.outdir, processed_temp_frame, display_img)
-            elif action == "REC_START" and not recording:
-                disp_h, disp_w = display_img.shape[:2]
-                video_writer = create_video_writer(args.outdir, disp_w, disp_h)
-                recording = True
-                record_start = time.time()
-            elif action == "REC_STOP" and recording:
-                recording = False
-                elapsed_str = "00:00:00"
-                if video_writer is not None:
-                    video_writer.release()
-                    video_writer = None
-            elif action == "FULLSCREEN":
-                fullscreen = not fullscreen
-                prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_AUTOSIZE
-                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
-                if not fullscreen:
-                    needs_recenter = True
-
-            if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
-                break
-    finally:
-        if video_writer is not None:
-            video_writer.release()
-        cap.release()
-        cv2.destroyAllWindows()
-
-    return 0
+    window = ThermalMainWindow(args, cap)
+    window.show()
+    return app.exec_()
 
 
 if __name__ == "__main__":
