@@ -6,62 +6,49 @@ import time
 import cv2
 import numpy as np
 
+from tc001.core.state import FrameMetrics, ViewerSettings
 from tc001.core.units import unit_symbol
 
 
 def build_snapshot_metadata(
     *,
-    use_kelvin: bool,
-    rotation_deg: int,
-    flip_h: bool,
-    flip_v: bool,
-    emissivity: float,
-    t_refl: float,
-    cal_offset: float,
+    settings: ViewerSettings,
     gain_label: str,
     user_nuc_active: bool,
-    destripe_enabled: bool,
-    dde_mode: str,
-    dde_strength: float,
-    deconv_strength: float,
-    mfsr_enabled: bool,
     mfsr_frames: int,
     scale_min_int,
     scale_max_int,
     scale_locked: bool,
-    iso_mode: str,
-    iso_temp,
-    iso_band: float,
-    metrics: dict,
-    anchor_sensor_pt,
-    roi_sensor_rect,
+    metrics: FrameMetrics = None,
+    anchor_sensor_pt=None,
+    roi_sensor_rect=None,
 ) -> dict:
-    m = metrics or {}
+    m = metrics.to_metadata_dict() if metrics is not None else {}
     anchor_list = [int(anchor_sensor_pt[0]), int(anchor_sensor_pt[1])] if anchor_sensor_pt else None
     roi_list = [int(v) for v in roi_sensor_rect] if roi_sensor_rect else None
     return {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "matrix_unit": "C",
-        "display_unit": unit_symbol(use_kelvin),
-        "rotation_deg": int(rotation_deg),
-        "flip_h": bool(flip_h),
-        "flip_v": bool(flip_v),
-        "emissivity": float(emissivity),
-        "t_refl_c": float(t_refl),
-        "cal_offset_c": float(cal_offset),
+        "display_unit": unit_symbol(settings.radiometry.use_kelvin),
+        "rotation_deg": int(settings.display.rotation_deg),
+        "flip_h": bool(settings.display.flip_h),
+        "flip_v": bool(settings.display.flip_v),
+        "emissivity": float(settings.radiometry.emissivity),
+        "t_refl_c": float(settings.radiometry.t_refl),
+        "cal_offset_c": float(settings.radiometry.cal_offset),
         "gain_mode": str(gain_label),
         "user_nuc_active": bool(user_nuc_active),
-        "destripe_enabled": bool(destripe_enabled),
-        "dde_mode": str(dde_mode),
-        "dde_strength": float(dde_strength),
-        "deconv_strength": float(deconv_strength),
-        "mfsr_enabled": bool(mfsr_enabled),
-        "mfsr_frames": int(mfsr_frames) if mfsr_enabled else 0,
+        "destripe_enabled": bool(settings.denoise.destripe_enabled),
+        "dde_mode": str(settings.enhancement.dde_mode),
+        "dde_strength": float(settings.enhancement.dde_strength),
+        "deconv_strength": float(settings.enhancement.deconv_strength),
+        "mfsr_enabled": bool(settings.enhancement.mfsr_enabled),
+        "mfsr_frames": int(mfsr_frames) if settings.enhancement.mfsr_enabled else 0,
         "scale_bounds_c": [scale_min_int, scale_max_int],
         "scale_locked": bool(scale_locked),
-        "iso_mode": str(iso_mode),
-        "iso_temp_c": float(iso_temp) if iso_temp is not None else None,
-        "iso_band_c": float(iso_band),
+        "iso_mode": str(settings.analysis.iso_mode),
+        "iso_temp_c": float(settings.analysis.iso_temp) if settings.analysis.iso_temp is not None else None,
+        "iso_band_c": float(settings.analysis.iso_band),
         "metrics_c": {
             "avg": m.get("avg"),
             "min": m.get("min"),
@@ -125,4 +112,3 @@ def save_snapshot(
         return True, time.strftime("%H:%M:%S")
     except Exception:
         return False, "SAVE ERR"
-

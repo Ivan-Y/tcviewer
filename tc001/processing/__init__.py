@@ -1,5 +1,4 @@
-
-"""Pure NumPy/OpenCV radiometric calibration, denoising, super-res, DDE, and colormapping."""
+"""Pure NumPy/OpenCV radiometric calibration, denoising, super-res, DDE, colormapping, and pipeline."""
 
 from .colormap import apply_palette, render_thermal_visual
 from .enhancement import (
@@ -13,14 +12,17 @@ from .enhancement import (
     temp_to_norm_f32,
 )
 from .nuc_destripe import UserNucCalibrator, apply_wavelet_fft_destripe
+from .pipeline import ProcessedFrame, ThermalPipeline
 from .radiometry import apply_emissivity_correction, parse_raw_temp_frame, raw_to_celsius
 from .super_res import SuperResAccumulator
 from .temporal import TemporalTempFilter
 
 __all__ = [
     "AdaptiveStatToneMapper",
+    "ProcessedFrame",
     "SuperResAccumulator",
     "TemporalTempFilter",
+    "ThermalPipeline",
     "UserNucCalibrator",
     "WienerDeconvCache",
     "apply_bilateral_3x3_temp",
@@ -36,4 +38,3 @@ __all__ = [
     "render_thermal_visual",
     "temp_to_norm_f32",
 ]
-

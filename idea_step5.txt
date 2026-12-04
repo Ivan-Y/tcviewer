@@ -1,0 +1,145 @@
+Принято — это очень важное требование. Если учесть его прямо сейчас на Шаге 5,
+то перенос редких настроек в отдельное Qt-меню/диалог (или переделка боковой
+панели, добавление тулбара/контекстного меню) станет чисто косметической задачей
+на уровне UI без риска сломать радиометрию, трекеры или запись.
+
+Ниже — скорректированный план Шага 5 с прицелом на полную независимость логики
+от интерфейса.
+
+Главная идея: единый Controller / Session API вместо логики внутри UI
+
+Сейчас после Шага 4 в ThermalMainWindow смешаны две вещи:
+
+1.  Реакция на конкретные Qt-события (keyPressEvent, клики мыши, ресайз).
+2.  Бизнес-правила (какие кэши сбросить при смене emissivity или NUC, как
+    сдвинуть iso_temp при калибровке, как поставить запись на паузу при обрыве
+    камеры).
+
+Если позже появится «Меню настроек» (например, SettingsDialog с QCheckBox,
+QDoubleSpinBox, QComboBox), то менять настройки нужно не через имитацию хоткеев
+и не копируя логику сброса фильтров в окно диалога. И хоткеи, и HUD, и будущий
+диалог настроек должны работать через один и тот же Controller API.
+
+  [Hotkeys / keymap] ──┐
+  [Canvas Mouse]     ──┼──► [ ThermalController ] ──► [ ViewerState ]
+  [Future Settings   ──┤        (единая логика       [ ThermalPipeline ]
+   Dialog / QMenu]   ──┘         и сбросы кэшей)     [ VideoRecorder / Snapshot ]
+
+Конкретные операции на Шаге 5
+
+1. Структурированное состояние с единой валидацией (tc001/core/state.py)
+
+Вынести все ~30 параметров из разрозненных полей ThermalMainWindow в
+типизированные @dataclass-модели с разбивкой по доменам (что сразу ложится в
+будущие вкладки/группы окна настроек):
+
+  - RadiometrySettings: emissivity, t_refl, cal_offset, use_kelvin, nuc_enabled
+  - DenoiseSettings: temp_frames, destripe_enabled, bilateral_enabled,
+    bilateral_temp_sigma
+  - EnhancementSettings: dde_mode, dde_strength, deconv_strength, mfsr_enabled
+  - DisplaySettings: colormap_idx, contrast, gamma, blur_level, rotation_deg,
+    flip_h, flip_v, scale
+  - AnalysisSettings: markers_enabled, profile_enabled, iso_mode, iso_temp,
+    iso_band, iso_alarm_enabled
+  - UiLayoutSettings: hud_enabled, colorbar_enabled, hud_profile (например,
+    "full" / "compact" — задел на разгрузку левой панели)
+
+Что это даёт:
+
+  - Убирается дублирование клампинга/округления между
+    ThermalMainWindow.__init__, config.py и _export_profile_dict.
+  - Любое новое окно настроек просто читает/пишет поля ViewerSettings (или
+    передаёт изменённую копию в контроллер).
+  - Убираются огромные сигнатуры в build_hud_sections (сейчас 39 аргументов) и
+    build_snapshot_metadata (23 аргумента) — вместо них передаются структуры
+    состояния и метрик.
+
+2. Чистый конвейер кадров (tc001/processing/pipeline.py — ThermalPipeline)
+
+  - Переносит в себя всю математику и хранение матриц/фильтров
+    (UserNucCalibrator, SuperResAccumulator, WienerDeconvCache,
+    AdaptiveStatToneMapper, TemporalTempFilter, ExtremumTracker,
+    ScaleBoundsController, FFC/freeze-детектор).
+  - Без единого импорта PySide6: принимает сырой кадр + ViewerSettings, отдаёт
+    ProcessedFrame (температурная матрица, метрики, визуальная теплокарта,
+    активный stat_lut, флаги ffc_active / stream_frozen).
+
+3. Прикладной контроллер (tc001/controller.py — ThermalController)
+
+Прослойка, которая связывает ViewerSettings, ThermalPipeline,
+TC001HardwareBridge, VideoRecorderController и экспорт снимков:
+
+  - Поддерживает два типа методов для каждой настройки:
+      - Абсолютные сеттеры (для виджетов меню настроек): set_emissivity(0.95),
+        set_dde_mode("dde_phe"), set_deconv_strength(0.7), set_isotherm(...),
+        set_orientation(rot, flip_h, flip_v), set_scale_locked(True, min_c,
+        max_c).
+      - Относительные команды (для хоткеев): step_emissivity(+0.01),
+        cycle_dde_mode(), apply_screen_orientation("rot90"),
+        adjust_calibration(+0.5).
+  - Гарантирует одинаковые побочные эффекты независимо от того, вызвана операция
+    кнопкой в будущем меню или горячей клавишей (сброс temp_filter / super_res /
+    stat_mapper, пересчёт замороженного кадра на паузе, обновление iso_temp при
+    калибровке).
+  - Возвращает UI-нейтральный результат ActionResult (например: alert_msg,
+    needs_rerender, needs_window_resize, needs_recenter, beep) — сам контроллер
+    ничего не знает о QWidget, окнах или диалогах.
+
+4. Вынос записи видео (tc001/export/video_recorder.py — VideoRecorderController)
+
+  - Инкапсулирует состояние записи (recording, паузы по paused/camera_online,
+    таймер, дозапись пропущенных кадров для сохранения FPS), убирая 6 полей и
+    всю логику таймингов из ThermalMainWindow.
+
+5. Подготовка HUD и композитора к разгрузке интерфейса (tc001/rendering/)
+
+  - overlays.py: вынести туда ~70 строк рисования перекрестия, маркеров MIN/MAX,
+    рамки ROI, точки A, линии A—P и бейджей FFC/PAUSED
+    (draw_measurement_overlays(...)).
+  - hud.py (важно для будущей разгрузки панели!):
+      - Превратить строки HUD в элементы со стабильными ключами (например,
+        "emissivity", "t_refl", "nuc", "deconv", "dde", "mfsr", "bilateral",
+        "destripe", "gamma", "blur" и т.д.).
+      - Добавить фильтр видимости секций/строк (например, visible_keys: set[str]
+        | None или пресеты "essential" / "full").
+      - Зачем: когда в будущем редкие параметры уедут в меню настроек, для
+        уменьшения левой панели не придётся переписывать вёрстку — достаточно
+        задать набор visible_keys для HUD. Также compute_hud_layout уже
+        автоматически пересчитает ширину и минимальную высоту окна под
+        уменьшенный список строк!
+  - compositor.py: вынести сборку hud + heatmap + colorbar + status_bar и расчёт
+    heatmap_rect, чтобы ThermalMainWindow не зависел жёстко от того, какие
+    именно панели сейчас включены или заменены на нативные виджеты Qt.
+
+6. Облегчённый ThermalMainWindow (tc001/ui/main_window.py)
+
+После выноса контроллера, пайплайна и композитора главное окно (~300 строк
+вместо ~770) будет отвечать только за:
+
+  - Размеры, масштаб, центрирование, fullscreen и таймеры Qt.
+  - Проброс событий мыши/клавиатуры (keymap.py \rightarrow
+    ThermalController.dispatch_action(...) и обработка ActionResult).
+  - В будущем — хостинг QMenuBar / кнопки «Settings» / SettingsDialog, которые
+    будут просто подписаны на обновления ViewerSettings и вызывать методы
+    ThermalController.
+
+7. Упаковка и автотесты (5.2)
+
+  - tc001/__main__.py + pyproject.toml.
+  - Тесты в tests/ (включая проверку эквивалентности: что изменение параметра
+    через будущий сеттер-метод контроллера и через hotkeys-команду даёт
+    идентичный результат в ViewerSettings и корректно сбрасывает нужные кэши
+    ThermalPipeline).
+
+Предлагаемое разбиение реализации на 2 подэтапа
+
+Чтобы изменения было удобно проверять пошагово:
+
+  - Шаг 5.1: core/state.py + processing/pipeline.py + export/video_recorder.py +
+    обновление rendering/ (overlays.py, compositor.py, фильтрация в hud.py) +
+    controller.py + облегчение ui/main_window.py (и при желании обновление
+    config.py под ViewerSettings).
+  - Шаг 5.2: tc001/__main__.py, pyproject.toml и полный набор автотестов tests/.
+
+Если такая архитектура подходит — напиши, и я выполню Шаг 5.1.
+
