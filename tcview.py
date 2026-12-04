@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
-Includes temporal denoising, unsharp sharpening, stabilized min/max markers,
-cursor temperature readout, single-column HUD with right-aligned hotkey hints.
+Includes adjustable multi-frame temporal denoising (up to 3 seconds at 25 fps),
+stabilized min/max markers, cursor temperature readout, and single-column HUD.
 """
 
 import argparse
@@ -29,6 +29,8 @@ COLORMAPS = [
 
 SENSOR_W = 256
 SENSOR_H = 192
+FPS = 25.0
+MAX_TEMPORAL_FRAMES = 75  # 3.0 seconds at 25 fps
 WINDOW_NAME = "Thermal"
 
 KEYBINDINGS_LINES = [
@@ -36,8 +38,7 @@ KEYBINDINGS_LINES = [
     "s / x : Threshold + / -",
     "d / c : Scale + / -",
     "f / v : Contrast + / -",
-    "t     : Temporal denoise on/off",
-    "u     : Unsharp sharpen on/off",
+    "t / y : TempNR frames + / - (1=OFF .. 75=3.0s)",
     "m     : Next colormap",
     "h     : Toggle HUD",
     "p     : Snapshot PNG",
@@ -87,15 +88,32 @@ class ExtremumTracker:
 
 
 class TemporalTempFilter:
-    """Motion-aware temporal filter across consecutive temperature frames."""
+    """Motion-aware temporal filter parameterized by equivalent frame window N."""
 
-    def __init__(self, alpha_static: float = 0.15, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
-        self.alpha_static = float(alpha_static)
+    def __init__(self, num_frames: int = 15, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
+        self.num_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = float(delta_thresh)
         self.state = None
 
+    def set_frames(self, num_frames: int):
+        new_val = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+        if new_val != self.num_frames:
+            self.num_frames = new_val
+            if self.num_frames == 1:
+                self.state = None
+
+    @property
+    def alpha_static(self) -> float:
+        if self.num_frames <= 1:
+            return 1.0
+        return 2.0 / (self.num_frames + 1.0)
+
     def update(self, temp_frame: np.ndarray) -> np.ndarray:
+        if self.num_frames <= 1:
+            self.state = None
+            return temp_frame
+
         cur = temp_frame.astype(np.float32, copy=False)
         if self.state is None or self.state.shape != cur.shape:
             self.state = cur.copy()
@@ -111,15 +129,32 @@ class TemporalTempFilter:
 
 
 class TemporalImageFilter:
-    """Motion-aware temporal filter on BGR frames so toggle 't' is visibly clear."""
+    """Motion-aware temporal filter on BGR frames parameterized by frame window N."""
 
-    def __init__(self, alpha_static: float = 0.20, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
-        self.alpha_static = float(alpha_static)
+    def __init__(self, num_frames: int = 15, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
+        self.num_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = float(delta_thresh)
         self.state = None
 
+    def set_frames(self, num_frames: int):
+        new_val = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+        if new_val != self.num_frames:
+            self.num_frames = new_val
+            if self.num_frames == 1:
+                self.state = None
+
+    @property
+    def alpha_static(self) -> float:
+        if self.num_frames <= 1:
+            return 1.0
+        return 2.0 / (self.num_frames + 1.0)
+
     def update(self, bgr_frame: np.ndarray) -> np.ndarray:
+        if self.num_frames <= 1:
+            self.state = None
+            return bgr_frame
+
         cur = bgr_frame.astype(np.float32, copy=False)
         if self.state is None or self.state.shape != cur.shape:
             self.state = cur.copy()
@@ -151,8 +186,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
-    parser.add_argument("--no-temporal", action="store_true", help="Start with temporal frame denoising disabled")
-    parser.add_argument("--sharpen", action="store_true", help="Start with unsharp sharpening enabled")
+    parser.add_argument(
+        "--temp-frames",
+        type=int,
+        default=15,
+        help="Temporal denoise averaging window in frames (1=OFF .. 75=3.0s at 25fps)",
+    )
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
@@ -163,6 +202,23 @@ def print_terminal_help():
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
     print("=====================================\n")
+
+
+def step_temporal_frames(current: int, direction: int) -> int:
+    """
+    Steps temporal frame window smoothly from 1 (OFF) up to 75 frames (3.0s at 25 fps).
+    """
+    presets = [1, 3, 5, 10, 15, 25, 38, 50, 63, 75]
+    if direction > 0:
+        for p in presets:
+            if p > current:
+                return p
+        return presets[-1]
+    else:
+        for p in reversed(presets):
+            if p < current:
+                return p
+        return presets[0]
 
 
 def raw_to_celsius(raw_values):
@@ -199,18 +255,12 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     return center_temp, avg_temp, max_state, min_state
 
 
-def apply_unsharp_mask(img: np.ndarray, amount: float = 1.1, radius: int = 2) -> np.ndarray:
-    ksize = radius * 2 + 1
-    blurred = cv2.GaussianBlur(img, (ksize, ksize), 0)
-    return cv2.addWeighted(img, 1.0 + amount, blurred, -amount, 0)
-
-
 def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
     os.makedirs(outdir, exist_ok=True)
     stamp = time.strftime("%Y%m%d--%H%M%S")
     filepath = os.path.join(outdir, f"{stamp}_output.avi")
     fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    return cv2.VideoWriter(filepath, fourcc, 25.0, (width, height))
+    return cv2.VideoWriter(filepath, fourcc, FPS, (width, height))
 
 
 def save_snapshot(outdir: str, image: np.ndarray) -> str:
@@ -231,22 +281,22 @@ def apply_palette(bgr_scaled: np.ndarray, colormap_idx: int):
 
 def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_color, thickness: int = 1):
     x, y = int(pos[0]), int(pos[1])
-    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, (0, 0, 0), thickness + 1, cv2.LINE_AA)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, (0, 0, 0), thickness + 2, cv2.LINE_AA)
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
-    Draws parameters strictly in one column with parameter text on the left
-    and hotkey hints aligned to the right edge of the panel.
+    Draws parameters strictly in one column with larger readable font,
+    parameter text on the left, and hotkey hints aligned to the right edge.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.38
+    font_scale = 0.48 if out_w >= 640 else 0.38
     thickness = 1
-    line_h = 15
-    pad_x = 8
-    pad_y = 6
-    gap_w = 18
+    line_h = 19 if out_w >= 640 else 15
+    pad_x = 10 if out_w >= 640 else 6
+    pad_y = 8 if out_w >= 640 else 5
+    gap_w = 22 if out_w >= 640 else 12
 
     max_left_w = 0
     max_right_w = 0
@@ -265,11 +315,11 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     box_h = min(desired_box_h, out_h)
 
     cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (0, 0, 0), -1)
-    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (70, 70, 70), 1)
+    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (80, 80, 80), 1)
 
     right_edge_x = box_w - pad_x
     for idx, (left_txt, right_txt, color) in enumerate(rows):
-        y_pos = pad_y + (idx + 1) * line_h - 3
+        y_pos = pad_y + (idx + 1) * line_h - 4
         if y_pos >= box_h - 2:
             break
         cv2.putText(heatmap, left_txt, (pad_x, y_pos), font, font_scale, color, thickness, cv2.LINE_AA)
@@ -277,7 +327,7 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
             (rw, _), _ = cv2.getTextSize(right_txt, font, font_scale, thickness)
             rx = max(pad_x + max_left_w + 6, right_edge_x - rw)
             if rx + rw <= box_w - 2:
-                cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (170, 210, 255), thickness, cv2.LINE_AA)
+                cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (180, 220, 255), thickness, cv2.LINE_AA)
 
 
 def main() -> int:
@@ -290,8 +340,7 @@ def main() -> int:
     blur_level = max(0, args.blur)
     alpha = max(0.1, min(3.0, round(args.contrast, 1)))
     threshold = max(0.0, float(args.threshold))
-    temporal_enabled = not args.no_temporal
-    sharpen_enabled = bool(args.sharpen)
+    temp_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(args.temp_frames)))
     hud = not args.no_hud
 
     fullscreen = False
@@ -304,8 +353,8 @@ def main() -> int:
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-    temp_filter = TemporalTempFilter(alpha_static=0.15, alpha_fast=0.85, delta_thresh=2.5)
-    img_filter = TemporalImageFilter(alpha_static=0.20, alpha_fast=0.85, delta_thresh=18.0)
+    temp_filter = TemporalTempFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=2.5)
+    img_filter = TemporalImageFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=18.0)
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos
@@ -333,7 +382,7 @@ def main() -> int:
 
             imdata, thdata = np.array_split(frame, 2)
             raw_temp_frame = parse_raw_temp_frame(thdata)
-            active_temp_frame = temp_filter.update(raw_temp_frame) if temporal_enabled else raw_temp_frame
+            active_temp_frame = temp_filter.update(raw_temp_frame)
 
             center_temp, avg_temp, max_state, min_state = extract_metrics(
                 active_temp_frame, max_tracker, min_tracker, threshold
@@ -341,10 +390,10 @@ def main() -> int:
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
+            label_font = 0.55 if out_w >= 640 else 0.45
 
             bgr = cv2.cvtColor(imdata, cv2.COLOR_YUV2BGR_YUYV)
-            if temporal_enabled:
-                bgr = img_filter.update(bgr)
+            bgr = img_filter.update(bgr)
             if abs(alpha - 1.0) > 1e-6:
                 bgr = cv2.convertScaleAbs(bgr, alpha=alpha)
 
@@ -352,8 +401,6 @@ def main() -> int:
             if blur_level > 0:
                 ksize = blur_level * 2 + 1
                 bgr_scaled = cv2.blur(bgr_scaled, (ksize, ksize))
-            if sharpen_enabled:
-                bgr_scaled = apply_unsharp_mask(bgr_scaled, amount=1.1, radius=2)
 
             heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
 
@@ -363,22 +410,22 @@ def main() -> int:
             cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (255, 255, 255), 2)
             cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (0, 0, 0), 1)
             cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
-            draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 10, cy - 10), 0.45, (0, 255, 255), 1)
+            draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 12, cy - 12), label_font, (0, 255, 255), 1)
 
             # Stabilized floating max / min markers
             if max_state is not None:
                 scol, srow, smax_c = max_state
                 mx, my = scol * scale, srow * scale
-                cv2.circle(heatmap, (mx, my), 5, (0, 0, 0), 2)
-                cv2.circle(heatmap, (mx, my), 5, (0, 0, 255), -1)
-                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 10, my + 5), 0.45, (0, 255, 255), 1)
+                cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
+                cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
+                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
 
             if min_state is not None:
                 scol, srow, smin_c = min_state
                 lx, ly = scol * scale, srow * scale
-                cv2.circle(heatmap, (lx, ly), 5, (0, 0, 0), 2)
-                cv2.circle(heatmap, (lx, ly), 5, (255, 0, 0), -1)
-                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 10, ly + 5), 0.45, (0, 255, 255), 1)
+                cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
+                cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
+                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
             # Cursor probe readout
             if hover_pos is not None:
@@ -387,10 +434,18 @@ def main() -> int:
                 sy = max(0, min(SENSOR_H - 1, hy // scale))
                 probe_c = float(active_temp_frame[sy, sx])
                 if 0 <= hx < out_w and 0 <= hy < out_h:
-                    draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 12, hy - 8), 0.42, (120, 255, 120), 1)
+                    draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
             # Single-column HUD with right-aligned hotkeys
             if hud:
+                if temp_frames <= 1:
+                    tempnr_label = "TempNR: OFF (1f)"
+                    tempnr_color = (0, 255, 255)
+                else:
+                    sec_val = temp_frames / FPS
+                    tempnr_label = f"TempNR: {temp_frames}f ({sec_val:.1f}s)"
+                    tempnr_color = (80, 255, 160)
+
                 rows = [
                     (f"Avg Temp: {avg_temp:.2f} C", "", (0, 255, 255)),
                     (f"Threshold: {threshold:.1f} C", "s/x", (0, 255, 255)),
@@ -398,8 +453,7 @@ def main() -> int:
                     (f"Blur: {blur_level}", "a/z", (0, 255, 255)),
                     (f"Scale: {scale}x", "d/c", (0, 255, 255)),
                     (f"Contrast: {alpha:.1f}", "f/v", (0, 255, 255)),
-                    (f"TempNR: {'ON' if temporal_enabled else 'OFF'}", "t", (80, 255, 160) if temporal_enabled else (0, 255, 255)),
-                    (f"Sharp: {'ON' if sharpen_enabled else 'OFF'}", "u", (80, 255, 160) if sharpen_enabled else (0, 255, 255)),
+                    (tempnr_label, "t/y", tempnr_color),
                     (f"Snapshot: {last_snap_str}", "p", (0, 255, 255)),
                     (f"Recording: {elapsed_str}", "r/o", (40, 40, 255) if recording else (200, 200, 200)),
                     (f"Fullscreen: {'ON' if fullscreen else 'OFF'}", "w", (0, 255, 255)),
@@ -443,13 +497,13 @@ def main() -> int:
             elif key == ord("v"):
                 alpha = max(0.1, round(alpha - 0.1, 1))
             elif key == ord("t"):
-                temporal_enabled = not temporal_enabled
-                temp_filter.reset()
-                img_filter.reset()
-                max_tracker.reset()
-                min_tracker.reset()
-            elif key == ord("u"):
-                sharpen_enabled = not sharpen_enabled
+                temp_frames = step_temporal_frames(temp_frames, +1)
+                temp_filter.set_frames(temp_frames)
+                img_filter.set_frames(temp_frames)
+            elif key == ord("y"):
+                temp_frames = step_temporal_frames(temp_frames, -1)
+                temp_filter.set_frames(temp_frames)
+                img_filter.set_frames(temp_frames)
             elif key == ord("h"):
                 hud = not hud
             elif key == ord("m"):
