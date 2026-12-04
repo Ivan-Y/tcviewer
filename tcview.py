@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
-using a dark-themed Tkinter window (no extra GUI deps, no toolbar, no RGB status strip,
-and automatic window centering on every scale change).
+using standard OpenCV HighGUI + NumPy (no PyQt5 or tkinter required), with window centering
+on scale changes and bottom temperature status strip.
 
 Strict processing pipeline:
   1. RAW data     : 16-bit telemetry -> Celsius float32 matrix
@@ -11,15 +11,13 @@ Strict processing pipeline:
   4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
                     hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
   5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur,
-                    dark theme status bar, and crisp HUD overlays
+                    bottom temperature status bar, and crisp HUD overlays
 """
 
 import argparse
-import base64
 import math
 import os
 import time
-import tkinter as tk
 import cv2
 import numpy as np
 
@@ -66,7 +64,7 @@ PHYSICAL_KEY_GROUPS = {
     "REC_START": {ord("r"), ord("R"), ord("к"), ord("К")},
     "REC_STOP": {ord("o"), ord("O"), ord("щ"), ord("Щ")},
     "FULLSCREEN": {ord("w"), ord("W"), ord("ц"), ord("Ц")},
-    "QUIT": {27},
+    "QUIT": {27, 0xFF1B},  # ESC / X11 XK_Escape
 }
 
 KEYBINDINGS_LINES = [
@@ -87,45 +85,45 @@ KEYBINDINGS_LINES = [
 ]
 
 
-def match_tk_action(event: tk.Event):
-    if event.keysym == "Escape":
-        return "QUIT"
-
-    candidates = set()
-    if event.char:
-        candidates.add(ord(event.char))
-    if isinstance(event.keycode, int) and event.keycode > 0:
-        candidates.add(event.keycode)
-        candidates.add(event.keycode & 0xFF)
-
+def match_action(raw_key: int):
+    if raw_key < 0:
+        return None
+    candidates = {raw_key, raw_key & 0xFF, raw_key & 0xFFFF}
     for action, codes in PHYSICAL_KEY_GROUPS.items():
         if candidates & codes:
             return action
     return None
 
 
-def center_window(root: tk.Tk, width: int, height: int):
-    """Centers the window on the screen for the given pixel dimensions."""
-    root.update_idletasks()
-    screen_w = max(1, int(root.winfo_screenwidth()))
-    screen_h = max(1, int(root.winfo_screenheight()))
+def get_screen_size():
+    """Returns (screen_w, screen_h) via xrandr/xdpyinfo if available, else sensible default."""
+    try:
+        out = os.popen("xrandr --current 2>/dev/null | grep '\\*'").read().strip()
+        if out:
+            res = out.split()[0]
+            w_str, h_str = res.split("x")
+            return int(w_str), int(h_str)
+    except Exception:
+        pass
+    try:
+        out = os.popen("xdpyinfo 2>/dev/null | grep dimensions").read()
+        if "dimensions:" in out:
+            res = out.split("dimensions:")[1].strip().split()[0]
+            w_str, h_str = res.split("x")
+            return int(w_str), int(h_str)
+    except Exception:
+        pass
+    return 1920, 1080
+
+
+def center_cv_window(win_name: str, width: int, height: int):
+    screen_w, screen_h = get_screen_size()
     pos_x = max(0, (screen_w - int(width)) // 2)
     pos_y = max(0, (screen_h - int(height)) // 2)
-    root.geometry(f"{int(width)}x{int(height)}+{pos_x}+{pos_y}")
-
-
-def bgr_to_tk_photo(bgr_img: np.ndarray) -> tk.PhotoImage:
-    """Converts a BGR uint8 array into a Tkinter PhotoImage without extra dependencies."""
-    ok, png_buf = cv2.imencode(".png", bgr_img)
-    if not ok:
-        h, w = bgr_img.shape[:2]
-        rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-        header = f"P6\n{w} {h}\n255\n".encode("ascii")
-        ppm_bytes = header + rgb.tobytes()
-        encoded = base64.b64encode(ppm_bytes).decode("ascii")
-        return tk.PhotoImage(data=encoded, format="PPM")
-    encoded = base64.b64encode(png_buf.tobytes()).decode("ascii")
-    return tk.PhotoImage(data=encoded, format="PNG")
+    try:
+        cv2.moveWindow(win_name, pos_x, pos_y)
+    except Exception:
+        pass
 
 
 def nearest_temporal_preset(value: int) -> int:
@@ -674,168 +672,73 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
                 cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (180, 220, 255), thickness, cv2.LINE_AA)
 
 
-class ThermalTkApp:
-    """Dark-themed Tkinter viewer driving the V4L2 capture loop and centering on scale change."""
+def main() -> int:
+    args = parse_args()
+    print_terminal_help()
 
-    def __init__(self, root: tk.Tk, args: argparse.Namespace, cap: cv2.VideoCapture):
-        self.root = root
-        self.args = args
-        self.cap = cap
+    scale = max(1, min(5, int(args.scale)))
+    colormap_idx = int(args.colormap) % len(COLORMAPS)
+    blur_level = max(0, int(args.blur))
+    alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
+    threshold = max(0.0, float(args.threshold))
+    temp_frames = nearest_temporal_preset(args.temp_frames)
+    bilateral_enabled = not args.no_bilateral
+    bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
+    colorbar_enabled = not args.no_colorbar
+    hud = not args.no_hud
 
-        self.root.title(WINDOW_NAME)
-        self.root.configure(bg="#121216")
-        self.root.resizable(False, False)
+    fullscreen = False
+    recording = False
+    video_writer = None
+    record_start = 0.0
+    elapsed_str = "00:00:00"
+    last_snap_str = "NONE"
 
-        self.canvas = tk.Canvas(
-            self.root,
-            highlightthickness=0,
-            bd=0,
-            bg="#0e0e10",
-        )
-        self.canvas.pack(side=tk.TOP, anchor=tk.NW)
+    hover_pos = None
+    anchor_sensor_pt = None
+    needs_recenter = True
+    last_win_size = None
 
-        self.scale = max(1, min(5, int(args.scale)))
-        self.colormap_idx = int(args.colormap) % len(COLORMAPS)
-        self.blur_level = max(0, int(args.blur))
-        self.alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
-        self.threshold = max(0.0, float(args.threshold))
-        self.temp_frames = nearest_temporal_preset(args.temp_frames)
-        self.bilateral_enabled = not args.no_bilateral
-        self.bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
-        self.colorbar_enabled = not args.no_colorbar
-        self.hud = not args.no_hud
+    max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+    min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+    scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
+    temp_filter = TemporalTempFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=2.5)
 
-        self.fullscreen = False
-        self.recording = False
-        self.video_writer = None
-        self.record_start = 0.0
-        self.elapsed_str = "00:00:00"
-        self.last_snap_str = "NONE"
+    def on_mouse(event, x, y, flags, param):
+        nonlocal hover_pos, anchor_sensor_pt
+        cur_scale = int(param["scale"])
+        if event == cv2.EVENT_MOUSEMOVE:
+            hover_pos = (int(x), int(y))
+        elif event == cv2.EVENT_LBUTTONDOWN:
+            if 0 <= x < SENSOR_W * cur_scale and 0 <= y < SENSOR_H * cur_scale:
+                sx = max(0, min(SENSOR_W - 1, int(x) // cur_scale))
+                sy = max(0, min(SENSOR_H - 1, int(y) // cur_scale))
+                anchor_sensor_pt = (sx, sy)
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            anchor_sensor_pt = None
 
-        self.hover_pos = None
-        self.anchor_sensor_pt = None
-        self.last_processed_temp = None
-        self.last_display_img = None
-        self.photo = None
-        self._last_geometry_size = None
-        self._needs_recenter = True
+    mouse_state = {"scale": scale}
 
-        self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-        self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-        self.scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
-        self.temp_filter = TemporalTempFilter(num_frames=self.temp_frames, alpha_fast=0.85, delta_thresh=2.5)
+    cap = cv2.VideoCapture(f"/dev/video{args.device}", cv2.CAP_V4L)
+    if not cap.isOpened():
+        print(f"Error: cannot open /dev/video{args.device}")
+        return 1
 
-        self.canvas.bind("<Motion>", self._on_mouse_move)
-        self.canvas.bind("<ButtonPress-1>", self._on_left_click)
-        self.canvas.bind("<ButtonPress-3>", self._on_right_click)
-        self.root.bind("<KeyPress>", self._on_key_press)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        self._after_id = None
-        self._poll_frame()
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
-    def _on_mouse_move(self, event: tk.Event):
-        self.hover_pos = (int(event.x), int(event.y))
+    try:
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                time.sleep(0.01)
+                continue
 
-    def _on_left_click(self, event: tk.Event):
-        out_w = SENSOR_W * self.scale
-        out_h = SENSOR_H * self.scale
-        if 0 <= event.x < out_w and 0 <= event.y < out_h:
-            sx = max(0, min(SENSOR_W - 1, int(event.x) // self.scale))
-            sy = max(0, min(SENSOR_H - 1, int(event.y) // self.scale))
-            self.anchor_sensor_pt = (sx, sy)
-
-    def _on_right_click(self, _event: tk.Event):
-        self.anchor_sensor_pt = None
-
-    def _set_scale(self, new_scale: int):
-        clamped = int(max(1, min(5, new_scale)))
-        if clamped != self.scale:
-            self.scale = clamped
-            self._needs_recenter = True
-
-    def _toggle_fullscreen(self):
-        self.fullscreen = not self.fullscreen
-        self.root.attributes("-fullscreen", self.fullscreen)
-        if not self.fullscreen:
-            self._needs_recenter = True
-            if self.last_display_img is not None:
-                h, w = self.last_display_img.shape[:2]
-                center_window(self.root, w, h)
-                self._last_geometry_size = (w, h)
-                self._needs_recenter = False
-
-    def _on_key_press(self, event: tk.Event):
-        action = match_tk_action(event)
-        if action == "QUIT":
-            self.close()
-        elif action == "BLUR_UP":
-            self.blur_level = min(10, self.blur_level + 1)
-        elif action == "BLUR_DOWN":
-            self.blur_level = max(0, self.blur_level - 1)
-        elif action == "THRESH_UP":
-            self.threshold = round(self.threshold + 0.5, 1)
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
-        elif action == "THRESH_DOWN":
-            self.threshold = max(0.0, round(self.threshold - 0.5, 1))
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
-        elif action == "SCALE_UP" and not self.recording:
-            self._set_scale(self.scale + 1)
-        elif action == "SCALE_DOWN" and not self.recording:
-            self._set_scale(self.scale - 1)
-        elif action == "CONTRAST_UP":
-            self.alpha = min(3.0, round(self.alpha + 0.1, 1))
-        elif action == "CONTRAST_DOWN":
-            self.alpha = max(0.1, round(self.alpha - 0.1, 1))
-        elif action == "TEMPNR_UP":
-            self.temp_frames = step_temporal_frames(self.temp_frames, +1)
-            self.temp_filter.set_frames(self.temp_frames)
-        elif action == "TEMPNR_DOWN":
-            self.temp_frames = step_temporal_frames(self.temp_frames, -1)
-            self.temp_filter.set_frames(self.temp_frames)
-        elif action == "BILATERAL":
-            self.bilateral_enabled = not self.bilateral_enabled
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
-        elif action == "COLORBAR" and not self.recording:
-            self.colorbar_enabled = not self.colorbar_enabled
-        elif action == "CLEAR_ANCHOR":
-            self.anchor_sensor_pt = None
-        elif action == "HUD":
-            self.hud = not self.hud
-        elif action == "COLORMAP":
-            self.colormap_idx = (self.colormap_idx + 1) % len(COLORMAPS)
-        elif action == "SNAPSHOT":
-            if self.last_processed_temp is not None and self.last_display_img is not None:
-                self.last_snap_str = save_snapshot(self.args.outdir, self.last_processed_temp, self.last_display_img)
-        elif action == "REC_START" and not self.recording:
-            if self.last_display_img is not None:
-                disp_h, disp_w = self.last_display_img.shape[:2]
-                self.video_writer = create_video_writer(self.args.outdir, disp_w, disp_h)
-                self.recording = True
-                self.record_start = time.time()
-        elif action == "REC_STOP" and self.recording:
-            self.recording = False
-            self.elapsed_str = "00:00:00"
-            if self.video_writer is not None:
-                self.video_writer.release()
-                self.video_writer = None
-        elif action == "FULLSCREEN":
-            self._toggle_fullscreen()
-
-    def _poll_frame(self):
-        if not self.cap.isOpened():
-            self.close()
-            return
-
-        ret, frame = self.cap.read()
-        if ret and frame is not None:
-            self.scale = max(1, min(5, int(self.scale)))
+            scale = max(1, min(5, int(scale)))
+            mouse_state["scale"] = scale
 
             # ===============================================================
             # 1. RAW DATA
@@ -846,37 +749,35 @@ class ThermalTkApp:
             # ===============================================================
             # 2. TEMPNR (TEMPORAL DENOISING)
             # ===============================================================
-            tempnr_frame = self.temp_filter.update(raw_temp_frame)
+            tempnr_frame = temp_filter.update(raw_temp_frame)
 
             # ===============================================================
             # 3. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
             # ===============================================================
-            if self.bilateral_enabled:
-                processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=self.bilateral_temp_sigma)
+            if bilateral_enabled:
+                processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=bilateral_temp_sigma)
             else:
                 processed_temp_frame = tempnr_frame
-
-            self.last_processed_temp = processed_temp_frame
 
             # ===============================================================
             # 4. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T)
             # ===============================================================
-            out_w = SENSOR_W * self.scale
-            out_h = SENSOR_H * self.scale
+            out_w = SENSOR_W * scale
+            out_h = SENSOR_H * scale
 
             center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
-                processed_temp_frame, self.max_tracker, self.min_tracker, self.threshold
+                processed_temp_frame, max_tracker, min_tracker, threshold
             )
 
-            scale_min_int, scale_max_int = self.scale_bounds.update(
+            scale_min_int, scale_max_int = scale_bounds.update(
                 max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
             )
 
             anchor_temp, probe_temp, delta_temp = compute_point_measurements(
                 processed_temp_frame,
-                anchor_sensor_pt=self.anchor_sensor_pt,
-                hover_pos=self.hover_pos,
-                scale=self.scale,
+                anchor_sensor_pt=anchor_sensor_pt,
+                hover_pos=hover_pos,
+                scale=scale,
                 out_w=out_w,
                 out_h=out_h,
             )
@@ -888,10 +789,10 @@ class ThermalTkApp:
                 processed_temp_frame,
                 t_min_int=scale_min_int,
                 t_max_int=scale_max_int,
-                contrast=self.alpha,
-                scale=self.scale,
-                blur_level=self.blur_level,
-                colormap_idx=self.colormap_idx,
+                contrast=alpha,
+                scale=scale,
+                blur_level=blur_level,
+                colormap_idx=colormap_idx,
             )
 
             label_font = 0.56 if out_w >= 640 else 0.46
@@ -907,40 +808,38 @@ class ThermalTkApp:
             # Stabilized floating max / min markers
             if max_state is not None:
                 scol, srow, smax_c = max_state
-                mx, my = int(scol) * self.scale, int(srow) * self.scale
+                mx, my = int(scol) * scale, int(srow) * scale
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
                 draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
 
             if min_state is not None:
                 scol, srow, smin_c = min_state
-                lx, ly = int(scol) * self.scale, int(srow) * self.scale
+                lx, ly = int(scol) * scale, int(srow) * scale
                 cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
                 draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
             # Pinned anchor point A
-            if self.anchor_sensor_pt is not None and anchor_temp is not None:
-                asx, asy = self.anchor_sensor_pt
-                ax = int(asx) * self.scale + self.scale // 2
-                ay = int(asy) * self.scale + self.scale // 2
+            if anchor_sensor_pt is not None and anchor_temp is not None:
+                asx, asy = anchor_sensor_pt
+                ax = int(asx) * scale + scale // 2
+                ay = int(asy) * scale + scale // 2
                 cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
                 cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
-                draw_outlined_text(
-                    heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1
-                )
+                draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1)
 
             # Cursor probe P and Delta-T line
             delta_str = "N/A"
-            if self.hover_pos is not None and probe_temp is not None:
-                hx, hy = int(self.hover_pos[0]), int(self.hover_pos[1])
+            if hover_pos is not None and probe_temp is not None:
+                hx, hy = int(hover_pos[0]), int(hover_pos[1])
                 probe_label = f"P: {probe_temp:.2f} C"
-                if delta_temp is not None and self.anchor_sensor_pt is not None:
+                if delta_temp is not None and anchor_sensor_pt is not None:
                     sign = "+" if delta_temp >= 0 else ""
                     delta_str = f"{sign}{delta_temp:.2f} C"
                     probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
-                    ax = int(self.anchor_sensor_pt[0]) * self.scale + self.scale // 2
-                    ay = int(self.anchor_sensor_pt[1]) * self.scale + self.scale // 2
+                    ax = int(anchor_sensor_pt[0]) * scale + scale // 2
+                    ay = int(anchor_sensor_pt[1]) * scale + scale // 2
                     cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
 
                 p_font = label_font * 0.95
@@ -949,13 +848,13 @@ class ThermalTkApp:
                 ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
                 draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
 
-            if self.hud:
-                if self.temp_frames <= 1:
+            if hud:
+                if temp_frames <= 1:
                     tempnr_label = "TEMPNR: OFF (1F)"
                     tempnr_color = (0, 255, 255)
                 else:
-                    sec_val = self.temp_frames / FPS
-                    tempnr_label = f"TEMPNR: {self.temp_frames}F ({sec_val:.2f}S)"
+                    sec_val = temp_frames / FPS
+                    tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.2f}S)"
                     tempnr_color = (80, 255, 160)
 
                 anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
@@ -963,38 +862,34 @@ class ThermalTkApp:
                     (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
                     (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
                     (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
-                    (f"THRESHOLD: {self.threshold:.1f} C", "S - X", (0, 255, 255)),
+                    (f"THRESHOLD: {threshold:.1f} C", "S - X", (0, 255, 255)),
                     (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
-                    (f"BLUR: {self.blur_level}", "A - Z", (0, 255, 255)),
-                    (f"SCALE: {self.scale}X", "D - C", (0, 255, 255)),
-                    (f"CONTRAST: {self.alpha:.1f}", "F - V", (0, 255, 255)),
+                    (f"BLUR: {blur_level}", "A - Z", (0, 255, 255)),
+                    (f"SCALE: {scale}X", "D - C", (0, 255, 255)),
+                    (f"CONTRAST: {alpha:.1f}", "F - V", (0, 255, 255)),
                     (tempnr_label, "T - Y", tempnr_color),
                     (
-                        f"BILATERAL: {'ON' if self.bilateral_enabled else 'OFF'}",
+                        f"BILATERAL: {'ON' if bilateral_enabled else 'OFF'}",
                         "B",
-                        (80, 255, 160) if self.bilateral_enabled else (0, 255, 255),
+                        (80, 255, 160) if bilateral_enabled else (0, 255, 255),
                     ),
                     (
-                        f"COLORBAR: {'ON' if self.colorbar_enabled else 'OFF'}",
+                        f"COLORBAR: {'ON' if colorbar_enabled else 'OFF'}",
                         "K",
-                        (80, 255, 160) if self.colorbar_enabled else (0, 255, 255),
+                        (80, 255, 160) if colorbar_enabled else (0, 255, 255),
                     ),
-                    (f"SNAPSHOT: {self.last_snap_str}", "P", (0, 255, 255)),
-                    (
-                        f"RECORDING: {self.elapsed_str}",
-                        "R - O",
-                        (40, 40, 255) if self.recording else (200, 200, 200),
-                    ),
-                    (f"FULLSCREEN: {'ON' if self.fullscreen else 'OFF'}", "W", (0, 255, 255)),
+                    (f"SNAPSHOT: {last_snap_str}", "P", (0, 255, 255)),
+                    (f"RECORDING: {elapsed_str}", "R - O", (40, 40, 255) if recording else (200, 200, 200)),
+                    (f"FULLSCREEN: {'ON' if fullscreen else 'OFF'}", "W", (0, 255, 255)),
                     ("HUD: ON", "H", (0, 255, 255)),
                     ("QUIT", "ESC", (0, 255, 255)),
                 ]
                 draw_single_column_hud(heatmap, rows, out_w, out_h)
 
-            if self.colorbar_enabled:
+            if colorbar_enabled:
                 bar_panel = render_colorbar_panel(
                     out_h,
-                    colormap_idx=self.colormap_idx,
+                    colormap_idx=colormap_idx,
                     t_min_int=scale_min_int,
                     t_max_int=scale_max_int,
                     anchor_temp=anchor_temp,
@@ -1016,56 +911,100 @@ class ThermalTkApp:
                 delta_temp=delta_temp,
             )
             display_img = np.vstack([main_scene, status_bar])
-            self.last_display_img = display_img
+
+            cv2.imshow(WINDOW_NAME, display_img)
 
             disp_h, disp_w = display_img.shape[:2]
-            self.canvas.configure(width=disp_w, height=disp_h)
-            self.photo = bgr_to_tk_photo(display_img)
-            self.canvas.delete("all")
-            self.canvas.create_image(0, 0, anchor=tk.NW, image=self.photo)
+            if not fullscreen and (needs_recenter or last_win_size != (disp_w, disp_h)):
+                center_cv_window(WINDOW_NAME, disp_w, disp_h)
+                last_win_size = (disp_w, disp_h)
+                needs_recenter = False
 
-            if not self.fullscreen and (self._needs_recenter or self._last_geometry_size != (disp_w, disp_h)):
-                center_window(self.root, disp_w, disp_h)
-                self._last_geometry_size = (disp_w, disp_h)
-                self._needs_recenter = False
+            if recording and video_writer is not None:
+                elapsed_sec = max(0.0, time.time() - record_start)
+                elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
+                video_writer.write(display_img)
 
-            if self.recording and self.video_writer is not None:
-                elapsed_sec = max(0.0, time.time() - self.record_start)
-                self.elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
-                self.video_writer.write(display_img)
+            raw_key = cv2.waitKeyEx(1)
+            action = match_action(raw_key)
 
-        self._after_id = self.root.after(1, self._poll_frame)
+            if action == "QUIT":
+                break
+            elif action == "BLUR_UP":
+                blur_level = min(10, blur_level + 1)
+            elif action == "BLUR_DOWN":
+                blur_level = max(0, blur_level - 1)
+            elif action == "THRESH_UP":
+                threshold = round(threshold + 0.5, 1)
+                max_tracker.reset()
+                min_tracker.reset()
+                scale_bounds.reset()
+            elif action == "THRESH_DOWN":
+                threshold = max(0.0, round(threshold - 0.5, 1))
+                max_tracker.reset()
+                min_tracker.reset()
+                scale_bounds.reset()
+            elif action == "SCALE_UP" and not recording:
+                new_scale = int(min(5, scale + 1))
+                if new_scale != scale:
+                    scale = new_scale
+                    needs_recenter = True
+            elif action == "SCALE_DOWN" and not recording:
+                new_scale = int(max(1, scale - 1))
+                if new_scale != scale:
+                    scale = new_scale
+                    needs_recenter = True
+            elif action == "CONTRAST_UP":
+                alpha = min(3.0, round(alpha + 0.1, 1))
+            elif action == "CONTRAST_DOWN":
+                alpha = max(0.1, round(alpha - 0.1, 1))
+            elif action == "TEMPNR_UP":
+                temp_frames = step_temporal_frames(temp_frames, +1)
+                temp_filter.set_frames(temp_frames)
+            elif action == "TEMPNR_DOWN":
+                temp_frames = step_temporal_frames(temp_frames, -1)
+                temp_filter.set_frames(temp_frames)
+            elif action == "BILATERAL":
+                bilateral_enabled = not bilateral_enabled
+                max_tracker.reset()
+                min_tracker.reset()
+                scale_bounds.reset()
+            elif action == "COLORBAR" and not recording:
+                colorbar_enabled = not colorbar_enabled
+            elif action == "CLEAR_ANCHOR":
+                anchor_sensor_pt = None
+            elif action == "HUD":
+                hud = not hud
+            elif action == "COLORMAP":
+                colormap_idx = (colormap_idx + 1) % len(COLORMAPS)
+            elif action == "SNAPSHOT":
+                last_snap_str = save_snapshot(args.outdir, processed_temp_frame, display_img)
+            elif action == "REC_START" and not recording:
+                disp_h, disp_w = display_img.shape[:2]
+                video_writer = create_video_writer(args.outdir, disp_w, disp_h)
+                recording = True
+                record_start = time.time()
+            elif action == "REC_STOP" and recording:
+                recording = False
+                elapsed_str = "00:00:00"
+                if video_writer is not None:
+                    video_writer.release()
+                    video_writer = None
+            elif action == "FULLSCREEN":
+                fullscreen = not fullscreen
+                prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_AUTOSIZE
+                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
+                if not fullscreen:
+                    needs_recenter = True
 
-    def close(self):
-        if self._after_id is not None:
-            try:
-                self.root.after_cancel(self._after_id)
-            except Exception:
-                pass
-            self._after_id = None
-        if self.video_writer is not None:
-            self.video_writer.release()
-            self.video_writer = None
-        if self.cap is not None and self.cap.isOpened():
-            self.cap.release()
-        self.root.destroy()
+            if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                break
+    finally:
+        if video_writer is not None:
+            video_writer.release()
+        cap.release()
+        cv2.destroyAllWindows()
 
-
-def main() -> int:
-    args = parse_args()
-    print_terminal_help()
-
-    cap = cv2.VideoCapture(f"/dev/video{args.device}", cv2.CAP_V4L)
-    if not cap.isOpened():
-        print(f"Error: cannot open /dev/video{args.device}")
-        return 1
-
-    cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
-    root = tk.Tk()
-    ThermalTkApp(root, args, cap)
-    root.mainloop()
     return 0
 
 
