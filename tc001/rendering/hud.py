@@ -1,12 +1,71 @@
-"""Left HUD sidebar layout, Unicode path rendering, section building, and panel drawing."""
+"""Left HUD sidebar layout, Unicode path rendering, filterable section builder, and panel drawing."""
 
 import sys
+from typing import FrozenSet, Optional
 import cv2
 import numpy as np
 from PySide6 import QtCore, QtGui
 
 from tc001.core.constants import FPS
+from tc001.core.state import RuntimeStatus, ViewerSettings
 from tc001.core.units import format_delta_01, format_temp_01, to_display_temp, unit_symbol
+
+HUD_ALL_KEYS: FrozenSet[str] = frozenset(
+    {
+        "anchor_a",
+        "roi_box",
+        "emissivity",
+        "t_refl",
+        "calibration",
+        "user_nuc",
+        "units",
+        "gain_mode",
+        "markers",
+        "isotherm",
+        "iso_alarm",
+        "tempnr",
+        "destripe",
+        "bilateral",
+        "detail",
+        "deconv",
+        "super_res",
+        "colormap",
+        "contrast",
+        "gamma",
+        "blur",
+        "rotate",
+        "mirror",
+        "scale",
+        "scale_lock",
+        "stream",
+        "snapshot",
+        "record",
+        "full_view",
+        "fullscreen",
+        "quit",
+    }
+)
+
+# Example slim preset ready for future Settings Menu decluttering
+HUD_ESSENTIAL_KEYS: FrozenSet[str] = frozenset(
+    {
+        "anchor_a",
+        "roi_box",
+        "emissivity",
+        "units",
+        "markers",
+        "isotherm",
+        "detail",
+        "colormap",
+        "scale",
+        "scale_lock",
+        "stream",
+        "snapshot",
+        "record",
+        "full_view",
+        "quit",
+    }
+)
 
 
 def make_hud_path_font() -> QtGui.QFont:
@@ -128,137 +187,106 @@ def render_path_lines_bgr(
 
 
 def build_hud_sections(
+    settings: ViewerSettings,
+    status: RuntimeStatus,
     *,
-    use_kelvin: bool,
-    markers_enabled: bool,
     auto_thr: float,
-    iso_mode: str,
-    iso_temp,
-    iso_band: float,
     iso_pct: float,
-    iso_alarm_enabled: bool,
-    alarm_tripped: bool,
-    temp_frames: int,
-    nuc_progress_str: str,
-    nuc_capturing: bool,
-    nuc_active: bool,
-    dde_mode: str,
-    dde_strength: float,
-    deconv_strength: float,
-    mfsr_enabled: bool,
-    mfsr_frames: int,
-    cal_offset: float,
-    t_refl: float,
-    emissivity: float,
-    gain_label: str,
-    scale: float,
-    rotation_deg: int,
-    flip_h: bool,
-    flip_v: bool,
-    scale_locked: bool,
-    scale_min_int,
-    scale_max_int,
-    paused: bool,
-    measured_fps: float,
-    last_snap_str: str,
-    elapsed_str: str,
-    recording: bool,
-    hud_enabled: bool,
-    colorbar_enabled: bool,
-    profile_enabled: bool,
-    fullscreen: bool,
-    destripe_enabled: bool,
-    bilateral_enabled: bool,
     cmap_name: str,
-    contrast: float,
-    gamma: float,
-    blur_level: float,
+    visible_keys: Optional[FrozenSet[str]] = None,
 ):
-    u = unit_symbol(use_kelvin)
+    r = settings.radiometry
+    dn = settings.denoise
+    en = settings.enhancement
+    dp = settings.display
+    an = settings.analysis
+    ui = settings.ui
 
-    if markers_enabled:
+    u = unit_symbol(r.use_kelvin)
+
+    if an.markers_enabled:
         markers_val = f"ON (AUTO {format_delta_01(auto_thr)}{u})"
         markers_col = (80, 255, 160)
     else:
         markers_val = "OFF"
         markers_col = (165, 165, 175)
 
-    if iso_mode == "off":
+    if an.iso_mode == "off":
         iso_val = "OFF"
         iso_col = (165, 165, 175)
-    elif iso_mode == "above":
-        iso_disp_str = format_temp_01(iso_temp if iso_temp is not None else 30.0, use_kelvin)
+    elif an.iso_mode == "above":
+        iso_disp_str = format_temp_01(an.iso_temp if an.iso_temp is not None else 30.0, r.use_kelvin)
         iso_val = f">={iso_disp_str}{u} ({iso_pct:.1f}%)"
         iso_col = (120, 255, 140)
     else:
-        iso_disp_str = format_temp_01(iso_temp if iso_temp is not None else 30.0, use_kelvin)
-        iso_band_str = format_delta_01(iso_band, signed=False)
+        iso_disp_str = format_temp_01(an.iso_temp if an.iso_temp is not None else 30.0, r.use_kelvin)
+        iso_band_str = format_delta_01(an.iso_band, signed=False)
         iso_val = f"{iso_disp_str}+-{iso_band_str}{u} ({iso_pct:.1f}%)"
         iso_col = (120, 255, 140)
 
-    if iso_alarm_enabled:
-        if alarm_tripped:
+    if an.iso_alarm_enabled:
+        if status.alarm_tripped:
             alarm_val, alarm_col = "TRIPPED!", (60, 60, 255)
-        elif iso_mode == "above":
+        elif an.iso_mode == "above":
             alarm_val, alarm_col = "ARMED", (80, 255, 160)
         else:
             alarm_val, alarm_col = "WAIT (ABOVE)", (0, 200, 255)
     else:
         alarm_val, alarm_col = "OFF", (165, 165, 175)
 
-    if temp_frames <= 1:
+    if dn.temp_frames <= 1:
         tempnr_val = "OFF (1F)"
         tempnr_col = (165, 165, 175)
     else:
-        tempnr_val = f"{temp_frames}F ({temp_frames / FPS:.2f}S)"
+        tempnr_val = f"{dn.temp_frames}F ({dn.temp_frames / FPS:.2f}S)"
         tempnr_col = (80, 255, 160)
 
-    if nuc_capturing:
+    if status.nuc_capturing:
         nuc_col = (0, 220, 255)
-    elif nuc_active:
+    elif status.nuc_active:
         nuc_col = (80, 255, 160)
     else:
         nuc_col = (165, 165, 175)
 
-    if dde_mode == "off":
+    if en.dde_mode == "off":
         dde_val, dde_col = "OFF", (165, 165, 175)
-    elif dde_mode == "dde":
-        dde_val, dde_col = f"DDE ({dde_strength:.2f})", (80, 255, 160)
-    elif dde_mode == "dde_phe":
-        dde_val, dde_col = f"DDE+PHE ({dde_strength:.2f})", (0, 230, 255)
+    elif en.dde_mode == "dde":
+        dde_val, dde_col = f"DDE ({en.dde_strength:.2f})", (80, 255, 160)
+    elif en.dde_mode == "dde_phe":
+        dde_val, dde_col = f"DDE+PHE ({en.dde_strength:.2f})", (0, 230, 255)
     else:
-        dde_val, dde_col = f"DDE+STAT ({dde_strength:.2f})", (120, 255, 190)
+        dde_val, dde_col = f"DDE+STAT ({en.dde_strength:.2f})", (120, 255, 190)
 
-    deconv_val = "OFF" if deconv_strength <= 1e-4 else f"ON ({deconv_strength:.1f})"
-    deconv_col = (165, 165, 175) if deconv_strength <= 1e-4 else (80, 255, 160)
+    deconv_val = "OFF" if en.deconv_strength <= 1e-4 else f"ON ({en.deconv_strength:.1f})"
+    deconv_col = (165, 165, 175) if en.deconv_strength <= 1e-4 else (80, 255, 160)
 
-    mfsr_val = f"2X ({mfsr_frames}F)" if mfsr_enabled else "OFF"
-    mfsr_col = (0, 230, 255) if mfsr_enabled else (165, 165, 175)
+    mfsr_val = f"2X ({status.mfsr_frames}F)" if en.mfsr_enabled else "OFF"
+    mfsr_col = (0, 230, 255) if en.mfsr_enabled else (165, 165, 175)
 
-    cal_col = (80, 255, 160) if abs(cal_offset) > 1e-6 else (0, 255, 255)
-    t_refl_str = format_temp_01(t_refl, use_kelvin)
-    cal_str = format_delta_01(cal_offset, signed=True)
-    units_val = "KELVIN (K)" if use_kelvin else "CELSIUS (C)"
-    units_col = (80, 255, 160) if use_kelvin else (0, 255, 255)
-    gain_col = (0, 180, 255) if gain_label == "LOW" else (0, 255, 255)
-    scale_str = f"{int(round(scale))}X" if abs(scale - round(scale)) < 0.02 else f"{scale:.2f}X"
+    cal_col = (80, 255, 160) if abs(r.cal_offset) > 1e-6 else (0, 255, 255)
+    t_refl_str = format_temp_01(r.t_refl, r.use_kelvin)
+    cal_str = format_delta_01(r.cal_offset, signed=True)
+    units_val = "KELVIN (K)" if r.use_kelvin else "CELSIUS (C)"
+    units_col = (80, 255, 160) if r.use_kelvin else (0, 255, 255)
+    gain_col = (0, 180, 255) if status.gain_label == "LOW" else (0, 255, 255)
+    scale_str = f"{int(round(dp.scale))}X" if abs(dp.scale - round(dp.scale)) < 0.02 else f"{dp.scale:.2f}X"
 
     rot_labels = {0: "0 DEG", 90: "+90 DEG", 180: "180 DEG", 270: "-90 DEG"}
-    rot_val = rot_labels.get(rotation_deg, f"{rotation_deg} DEG")
-    rot_col = (80, 255, 160) if rotation_deg != 0 else (0, 255, 255)
+    rot_val = rot_labels.get(dp.rotation_deg, f"{dp.rotation_deg} DEG")
+    rot_col = (80, 255, 160) if dp.rotation_deg != 0 else (0, 255, 255)
 
-    if flip_h and flip_v:
+    if dp.flip_h and dp.flip_v:
         mirror_val, mirror_col = "H + V", (80, 255, 160)
-    elif flip_h:
+    elif dp.flip_h:
         mirror_val, mirror_col = "HORIZ (H)", (80, 255, 160)
-    elif flip_v:
+    elif dp.flip_v:
         mirror_val, mirror_col = "VERT (V)", (80, 255, 160)
     else:
         mirror_val, mirror_col = "OFF", (165, 165, 175)
 
-    if scale_locked and scale_min_int is not None:
-        l_min = int(round(to_display_temp(scale_min_int, use_kelvin)))
-        l_max = int(round(to_display_temp(scale_max_int, use_kelvin)))
+    if status.scale_locked and status.scale_min_int is not None:
+        l_min = int(round(to_display_temp(status.scale_min_int, r.use_kelvin)))
+        l_max = int(round(to_display_temp(status.scale_max_int, r.use_kelvin)))
         lock_val = f"ON ({l_min}..{l_max}{u})"
         lock_col = (0, 180, 255)
         lock_key = "L/LT-RT"
@@ -267,73 +295,84 @@ def build_hud_sections(
         lock_col = (165, 165, 175)
         lock_key = "L"
 
-    if paused:
+    if status.paused:
         stream_val, stream_col = "PAUSED", (0, 220, 255)
     else:
-        stream_val, stream_col = f"{measured_fps:.1f} FPS", (80, 255, 160)
+        stream_val, stream_col = f"{status.measured_fps:.1f} FPS", (80, 255, 160)
 
-    full_view_all_on = hud_enabled and colorbar_enabled and profile_enabled
+    full_view_all_on = ui.hud_enabled and ui.colorbar_enabled and an.profile_enabled
     full_view_val = "ON" if full_view_all_on else "PARTIAL"
     full_view_col = (80, 255, 160) if full_view_all_on else (0, 220, 255)
 
-    return [
+    raw_sections = [
         (
             "METROLOGY",
             [
-                ("ANCHOR A", "", "LMB/RMB", (165, 165, 175)),
-                ("ROI BOX", "", "SHFT+LMB/RMB", (165, 165, 175)),
-                ("EMISSIVITY", f"{emissivity:.2f}", "E-Q", (80, 255, 160) if emissivity < 0.999 else (0, 255, 255)),
-                ("T_REFL", f"{t_refl_str} {u}", "3-4", (0, 255, 255) if abs(t_refl - 25.0) < 1e-6 else (80, 255, 160)),
-                ("CALIBRATION", f"{cal_str} {u}", "UP-DN", cal_col),
-                ("USER NUC", nuc_progress_str, "K/SHF+K", nuc_col),
-                ("UNITS", units_val, "U", units_col),
-                ("GAIN MODE", gain_label, "X", gain_col),
+                ("anchor_a", "ANCHOR A", "", "LMB/RMB", (165, 165, 175)),
+                ("roi_box", "ROI BOX", "", "SHFT+LMB/RMB", (165, 165, 175)),
+                ("emissivity", "EMISSIVITY", f"{r.emissivity:.2f}", "E-Q", (80, 255, 160) if r.emissivity < 0.999 else (0, 255, 255)),
+                ("t_refl", "T_REFL", f"{t_refl_str} {u}", "3-4", (0, 255, 255) if abs(r.t_refl - 25.0) < 1e-6 else (80, 255, 160)),
+                ("calibration", "CALIBRATION", f"{cal_str} {u}", "UP-DN", cal_col),
+                ("user_nuc", "USER NUC", status.nuc_progress_str, "K/SHF+K", nuc_col),
+                ("units", "UNITS", units_val, "U", units_col),
+                ("gain_mode", "GAIN MODE", status.gain_label, "X", gain_col),
             ],
         ),
         (
             "ANALYSIS",
             [
-                ("MARKERS", markers_val, "S", markers_col),
-                ("ISOTHERM", iso_val, "I/J-N/[]", iso_col),
-                ("ISO ALARM", alarm_val, "5", alarm_col),
+                ("markers", "MARKERS", markers_val, "S", markers_col),
+                ("isotherm", "ISOTHERM", iso_val, "I/J-N/[]", iso_col),
+                ("iso_alarm", "ISO ALARM", alarm_val, "5", alarm_col),
             ],
         ),
         (
             "DENOISE",
             [
-                ("TEMPNR", tempnr_val, "T-Y", tempnr_col),
-                ("DESTRIPE", "ON" if destripe_enabled else "OFF", ";", (80, 255, 160) if destripe_enabled else (165, 165, 175)),
-                ("BILATERAL", "ON (VIS)" if bilateral_enabled else "OFF", "B", (80, 255, 160) if bilateral_enabled else (165, 165, 175)),
+                ("tempnr", "TEMPNR", tempnr_val, "T-Y", tempnr_col),
+                ("destripe", "DESTRIPE", "ON" if dn.destripe_enabled else "OFF", ";", (80, 255, 160) if dn.destripe_enabled else (165, 165, 175)),
+                ("bilateral", "BILATERAL", "ON (VIS)" if dn.bilateral_enabled else "OFF", "B", (80, 255, 160) if dn.bilateral_enabled else (165, 165, 175)),
             ],
         ),
         (
             "DISPLAY",
             [
-                ("DETAIL", dde_val, "G/,-.", dde_col),
-                ("DECONV", deconv_val, "'", deconv_col),
-                ("SUPER RES", mfsr_val, "TAB", mfsr_col),
-                ("COLORMAP", cmap_name.upper(), "M", (0, 255, 255)),
-                ("CONTRAST", f"{contrast:.1f}", "F-V", (0, 255, 255)),
-                ("GAMMA", f"{gamma:.1f}", "1-2", (80, 255, 160) if abs(gamma - 1.0) > 1e-6 else (0, 255, 255)),
-                ("BLUR", f"{blur_level:.1f}", "A-Z", (0, 255, 255)),
-                ("ROTATE", rot_val, "6/7/8", rot_col),
-                ("MIRROR", mirror_val, "9-0", mirror_col),
-                ("SCALE", scale_str, "D-C", (0, 255, 255)),
-                ("SCALE LOCK", lock_val, lock_key, lock_col),
+                ("detail", "DETAIL", dde_val, "G/,-.", dde_col),
+                ("deconv", "DECONV", deconv_val, "'", deconv_col),
+                ("super_res", "SUPER RES", mfsr_val, "TAB", mfsr_col),
+                ("colormap", "COLORMAP", cmap_name.upper(), "M", (0, 255, 255)),
+                ("contrast", "CONTRAST", f"{dp.contrast:.1f}", "F-V", (0, 255, 255)),
+                ("gamma", "GAMMA", f"{dp.gamma:.1f}", "1-2", (80, 255, 160) if abs(dp.gamma - 1.0) > 1e-6 else (0, 255, 255)),
+                ("blur", "BLUR", f"{dp.blur_level:.1f}", "A-Z", (0, 255, 255)),
+                ("rotate", "ROTATE", rot_val, "6/7/8", rot_col),
+                ("mirror", "MIRROR", mirror_val, "9-0", mirror_col),
+                ("scale", "SCALE", scale_str, "D-C", (0, 255, 255)),
+                ("scale_lock", "SCALE LOCK", lock_val, lock_key, lock_col),
             ],
         ),
         (
             "SYSTEM",
             [
-                ("STREAM", stream_val, "SPACE", stream_col),
-                ("SNAPSHOT", last_snap_str, "P", (0, 255, 255)),
-                ("RECORD", elapsed_str, "R-O", (60, 80, 255) if recording else (165, 165, 175)),
-                ("FULL VIEW", full_view_val, "H", full_view_col),
-                ("FULLSCREEN", "ON" if fullscreen else "OFF", "W", (80, 255, 160) if fullscreen else (165, 165, 175)),
-                ("QUIT", "", "ESC", (200, 200, 210)),
+                ("stream", "STREAM", stream_val, "SPACE", stream_col),
+                ("snapshot", "SNAPSHOT", status.last_snap_str, "P", (0, 255, 255)),
+                ("record", "RECORD", status.record_elapsed, "R-O", (60, 80, 255) if status.recording else (165, 165, 175)),
+                ("full_view", "FULL VIEW", full_view_val, "H", full_view_col),
+                ("fullscreen", "FULLSCREEN", "ON" if status.fullscreen else "OFF", "W", (80, 255, 160) if status.fullscreen else (165, 165, 175)),
+                ("quit", "QUIT", "", "ESC", (200, 200, 210)),
             ],
         ),
     ]
+
+    filtered_sections = []
+    for sec_title, rows in raw_sections:
+        kept = [
+            (label_txt, val_txt, key_txt, val_col)
+            for row_id, label_txt, val_txt, key_txt, val_col in rows
+            if visible_keys is None or row_id in visible_keys
+        ]
+        if kept:
+            filtered_sections.append((sec_title, kept))
+    return filtered_sections
 
 
 def compute_hud_layout(
