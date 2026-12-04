@@ -2,7 +2,7 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window (no toolbar, no RGB status strip,
-and automatic window centering on every scale change).
+default integer scale 4x, and window centering attempt on scale changes).
 
 Strict processing pipeline:
   1. RAW data     : 16-bit telemetry -> Celsius float32 matrix
@@ -41,7 +41,7 @@ COLORMAPS = [
 SENSOR_W = 256
 SENSOR_H = 192
 FPS = 25.0
-TEMPORAL_PRESETS = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256]
+TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 MAX_TEMPORAL_FRAMES = TEMPORAL_PRESETS[-1]
 WINDOW_NAME = "Thermal"
 
@@ -319,7 +319,7 @@ def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) ->
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
-    parser.add_argument("--scale", type=int, default=5, help="Integer display scale multiplier (1..5)")
+    parser.add_argument("--scale", type=int, default=4, help="Integer display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=0, help="Initial visual-only blur level (0..10)")
     parser.add_argument("--contrast", type=float, default=1.0, help="Initial visual contrast alpha (default: 1.0)")
@@ -712,7 +712,7 @@ class DarkCanvasWidget(QtWidgets.QLabel):
 
 
 class ThermalMainWindow(QtWidgets.QMainWindow):
-    """Dark-themed PyQt5 main window with automatic centering on scale changes."""
+    """Dark-themed PyQt5 main window."""
 
     def __init__(self, args: argparse.Namespace, cap: cv2.VideoCapture):
         super().__init__()
@@ -819,14 +819,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         def _do_recenter():
             if self.fullscreen:
                 return
-            px, py = self._place_window_centered(w, h)
-            if abs(self.x() - px) > 4 or abs(self.y() - py) > 4:
-                self.hide()
-                self.move(px, py)
-                self.show()
-                wh = self.windowHandle()
-                if wh is not None:
-                    wh.setPosition(px, py)
+            self._place_window_centered(w, h)
 
         QtCore.QTimer.singleShot(40, _do_recenter)
 
