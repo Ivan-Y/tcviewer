@@ -8,7 +8,7 @@ Strict processing pipeline:
   3. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference)
   4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
                     hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
-  5. VISUAL STAGE : Colormap normalization, display scaling, visual-only blur, and crisp HUD overlays
+  5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur, and crisp HUD overlays
 """
 
 import argparse
@@ -68,7 +68,7 @@ PHYSICAL_KEY_GROUPS = {
 KEYBINDINGS_LINES = [
     "A - Z : BLUR + / - (VISUAL ONLY)",
     "S - X : THRESHOLD + / -",
-    "D - C : SCALE + / -",
+    "D - C : SCALE + / - (INTEGER 1X..5X)",
     "F - V : CONTRAST + / - (VISUAL ONLY)",
     "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     "B     : TOGGLE 3X3 BILATERAL FILTER",
@@ -287,10 +287,10 @@ def is_raspberrypi() -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
-    parser.add_argument("--scale", type=int, default=5, help="Display scale multiplier (1..5)")
+    parser.add_argument("--scale", type=int, default=5, help="Integer display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=0, help="Initial visual-only blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.2, help="Initial visual contrast alpha (0.1..3.0)")
+    parser.add_argument("--contrast", type=float, default=1.0, help="Initial visual contrast alpha (default: 1.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -342,7 +342,6 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
-    # Light 3x3 Gaussian only to suppress isolated 1-pixel hot/cold spikes when locating extrema
     temp_locate = cv2.GaussianBlur(temp_frame, (3, 3), 0)
 
     min_idx = int(np.argmin(temp_locate))
@@ -381,8 +380,8 @@ def compute_point_measurements(
     if hover_pos is not None:
         hx, hy = hover_pos
         if 0 <= hx < out_w and 0 <= hy < out_h:
-            sx = max(0, min(SENSOR_W - 1, hx // scale))
-            sy = max(0, min(SENSOR_H - 1, hy // scale))
+            sx = max(0, min(SENSOR_W - 1, int(hx) // int(scale)))
+            sy = max(0, min(SENSOR_H - 1, int(hy) // int(scale)))
             probe_temp = float(temp_frame[sy, sx])
             if anchor_temp is not None:
                 delta_temp = probe_temp - anchor_temp
@@ -402,7 +401,7 @@ def save_snapshot(outdir: str, temp_matrix: np.ndarray, visual_image: np.ndarray
 
 
 # ---------------------------------------------------------------------------
-# STAGE 5: VISUALIZATION & BLUR (DISPLAY ONLY)
+# STAGE 5: VISUALIZATION & BLUR (DISPLAY ONLY, INTEGER PIXEL GRID)
 # ---------------------------------------------------------------------------
 def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
     """
@@ -431,17 +430,25 @@ def render_thermal_visual(
     t_min_int: int,
     t_max_int: int,
     contrast: float,
-    out_w: int,
-    out_h: int,
+    scale: int,
     blur_level: int,
     colormap_idx: int,
 ):
-    """Builds the visual heatmap layer only; never feeds back into temperature calculations."""
+    """Builds the visual heatmap layer on an exact integer scale grid."""
+    int_scale = max(1, int(scale))
+    out_w = SENSOR_W * int_scale
+    out_h = SENSOR_H * int_scale
+
     norm_u8 = temp_to_norm_u8(temp_frame, t_min_int, t_max_int, contrast=contrast)
-    gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+    if int_scale == 1:
+        gray_scaled = norm_u8
+    else:
+        gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+
     if blur_level > 0:
-        ksize = blur_level * 2 + 1
+        ksize = int(blur_level) * 2 + 1
         gray_scaled = cv2.blur(gray_scaled, (ksize, ksize))
+
     return apply_palette(gray_scaled, colormap_idx)
 
 
@@ -450,7 +457,7 @@ def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter
     stamp = time.strftime("%Y%m%d--%H%M%S")
     filepath = os.path.join(outdir, f"{stamp}_output.avi")
     fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    return cv2.VideoWriter(filepath, fourcc, FPS, (width, height))
+    return cv2.VideoWriter(filepath, fourcc, FPS, (int(width), int(height)))
 
 
 def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_color, thickness: int = 1):
@@ -470,21 +477,21 @@ def render_colorbar_panel(
     """
     Renders a vertical temperature scale (Colorbar) with integer degree labels
     every 1 C to the left of the bar, bounds from ceil(max+0.5) / floor(min-0.5),
-    and tick markers placed strictly at temp_to_y(temp).
+    and unclipped glyph vertical margins.
     """
-    left_label_w = 42
+    left_label_w = 44
     bar_x0 = left_label_w + 8
     bar_w = 18
     right_marker_w = 24
     panel_w = bar_x0 + bar_w + right_marker_w
 
-    top_pad = 16
-    bot_pad = 16
-    bar_h = max(40, height - top_pad - bot_pad)
+    top_pad = 18
+    bot_pad = 18
+    bar_h = max(40, int(height) - top_pad - bot_pad)
 
-    panel = np.zeros((height, panel_w, 3), dtype=np.uint8)
+    panel = np.zeros((int(height), panel_w, 3), dtype=np.uint8)
     panel[:, :] = (16, 16, 16)
-    cv2.rectangle(panel, (0, 0), (panel_w - 1, height - 1), (65, 65, 65), 1)
+    cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (65, 65, 65), 1)
 
     grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
     grad_gray = np.repeat(grad, bar_w, axis=1)
@@ -497,62 +504,66 @@ def render_colorbar_panel(
 
     span = max(1, t_max_int - t_min_int)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    f_scale = 0.40
+    f_scale = 0.42
 
     def temp_to_y(val: float) -> int:
         ratio = (float(val) - float(t_min_int)) / float(span)
         ratio = max(0.0, min(1.0, ratio))
         return int(round(y1 - ratio * bar_h))
 
-    min_px_gap = 12
+    min_px_gap = 14
     last_drawn_y = None
     for deg in range(t_max_int, t_min_int - 1, -1):
         ty = temp_to_y(float(deg))
         cv2.line(panel, (bar_x0 - 4, ty), (bar_x0, ty), (210, 210, 210), 1)
         if last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap or deg in (t_max_int, t_min_int):
             lbl = f"{deg}"
-            (tw, th), _ = cv2.getTextSize(lbl, font, f_scale, 1)
+            (tw, th), base = cv2.getTextSize(lbl, font, f_scale, 1)
             tx = max(3, bar_x0 - 7 - tw)
-            ty_text = max(th + 3, min(height - 3, ty + th // 2))
+            ty_text = max(th + 4, min(int(height) - base - 4, ty + th // 2))
             cv2.putText(panel, lbl, (tx, ty_text), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
             last_drawn_y = ty
 
     if anchor_temp is not None:
         ay = temp_to_y(anchor_temp)
         cv2.line(panel, (bar_x0 - 2, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
-        cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.40, (0, 220, 255), 1, cv2.LINE_AA)
+        (_, th), base = cv2.getTextSize("A", font, 0.42, 1)
+        ay_txt = max(th + 4, min(int(height) - base - 4, ay + th // 2))
+        cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay_txt), font, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
         py = temp_to_y(probe_temp)
         cv2.line(panel, (bar_x0 - 2, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
-        cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.40, (120, 255, 120), 1, cv2.LINE_AA)
+        (_, th), base = cv2.getTextSize("P", font, 0.42, 1)
+        py_txt = max(th + 4, min(int(height) - base - 4, py + th // 2))
+        cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py_txt), font, 0.42, (120, 255, 120), 1, cv2.LINE_AA)
 
     return panel
 
 
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
-    Draws parameters strictly in one column with unclipped glyph height,
-    parameter text on the left, and uppercase 'X - Y' hotkey hints
-    aligned to the right edge of the panel.
+    Draws parameters strictly in one column with generous vertical line spacing
+    and exact glyph metric alignment so top/bottom strokes of characters are never clipped.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.52 if out_w >= 640 else 0.42
+    font_scale = 0.54 if out_w >= 640 else 0.44
     thickness = 1
 
     max_left_w = 0
     max_right_w = 0
-    max_glyph_h = 0
+    max_ascent = 0
+    max_descent = 0
     for left_txt, right_txt, _ in rows:
-        (lw, lh), base = cv2.getTextSize(left_txt, font, font_scale, thickness)
+        (lw, lh), lbase = cv2.getTextSize(left_txt, font, font_scale, thickness)
         (rw, rh), rbase = cv2.getTextSize(right_txt, font, font_scale, thickness)
-        if lw > max_left_w:
-            max_left_w = lw
-        if rw > max_right_w:
-            max_right_w = rw
-        max_glyph_h = max(max_glyph_h, lh + base, rh + rbase)
+        max_left_w = max(max_left_w, lw)
+        max_right_w = max(max_right_w, rw)
+        max_ascent = max(max_ascent, lh, rh)
+        max_descent = max(max_descent, lbase, rbase)
 
-    line_h = max(22 if out_w >= 640 else 18, max_glyph_h + 6)
+    # Extra vertical clearance (+10 px) prevents sub-pixel/AA clipping on horizontal strokes
+    line_h = max(25 if out_w >= 640 else 20, max_ascent + max_descent + 10)
     pad_x = 12 if out_w >= 640 else 8
     pad_y = 10 if out_w >= 640 else 6
     gap_w = 24 if out_w >= 640 else 14
@@ -567,11 +578,12 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (80, 80, 80), 1)
 
     right_edge_x = box_w - pad_x
+    vertical_pad_in_row = max(4, (line_h - (max_ascent + max_descent)) // 2)
+
     for idx, (left_txt, right_txt, color) in enumerate(rows):
-        (_, lh), base = cv2.getTextSize(left_txt, font, font_scale, thickness)
         row_top = pad_y + idx * line_h
-        y_pos = row_top + lh + max(1, (line_h - (lh + base)) // 2)
-        if y_pos + base >= box_h - 1:
+        y_pos = int(row_top + vertical_pad_in_row + max_ascent)
+        if y_pos + max_descent + 2 >= box_h:
             break
         cv2.putText(heatmap, left_txt, (pad_x, y_pos), font, font_scale, color, thickness, cv2.LINE_AA)
         if right_txt:
@@ -585,10 +597,10 @@ def main() -> int:
     args = parse_args()
     print_terminal_help()
 
-    scale = max(1, min(5, args.scale))
-    colormap_idx = args.colormap % len(COLORMAPS)
-    blur_level = max(0, args.blur)
-    alpha = max(0.1, min(3.0, round(args.contrast, 1)))
+    scale = max(1, min(5, int(args.scale)))
+    colormap_idx = int(args.colormap) % len(COLORMAPS)
+    blur_level = max(0, int(args.blur))
+    alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
     threshold = max(0.0, float(args.threshold))
     temp_frames = nearest_temporal_preset(args.temp_frames)
     bilateral_enabled = not args.no_bilateral
@@ -613,13 +625,13 @@ def main() -> int:
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos, anchor_sensor_pt
-        cur_scale = param["scale"]
+        cur_scale = int(param["scale"])
         if event == cv2.EVENT_MOUSEMOVE:
-            hover_pos = (x, y)
+            hover_pos = (int(x), int(y))
         elif event == cv2.EVENT_LBUTTONDOWN:
             if 0 <= x < SENSOR_W * cur_scale and 0 <= y < SENSOR_H * cur_scale:
-                sx = max(0, min(SENSOR_W - 1, x // cur_scale))
-                sy = max(0, min(SENSOR_H - 1, y // cur_scale))
+                sx = max(0, min(SENSOR_W - 1, int(x) // cur_scale))
+                sy = max(0, min(SENSOR_H - 1, int(y) // cur_scale))
                 anchor_sensor_pt = (sx, sy)
         elif event == cv2.EVENT_RBUTTONDOWN:
             anchor_sensor_pt = None
@@ -634,7 +646,8 @@ def main() -> int:
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    # WINDOW_AUTOSIZE enforces exact 1:1 native pixel mapping without fractional window rescaling
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
     try:
@@ -644,6 +657,7 @@ def main() -> int:
                 time.sleep(0.01)
                 continue
 
+            scale = max(1, min(5, int(scale)))
             mouse_state["scale"] = scale
 
             # ===============================================================
@@ -696,8 +710,7 @@ def main() -> int:
                 t_min_int=scale_min_int,
                 t_max_int=scale_max_int,
                 contrast=alpha,
-                out_w=out_w,
-                out_h=out_h,
+                scale=scale,
                 blur_level=blur_level,
                 colormap_idx=colormap_idx,
             )
@@ -715,14 +728,14 @@ def main() -> int:
             # Stabilized floating max / min markers
             if max_state is not None:
                 scol, srow, smax_c = max_state
-                mx, my = scol * scale, srow * scale
+                mx, my = int(scol) * scale, int(srow) * scale
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
                 draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
 
             if min_state is not None:
                 scol, srow, smin_c = min_state
-                lx, ly = scol * scale, srow * scale
+                lx, ly = int(scol) * scale, int(srow) * scale
                 cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
                 draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
@@ -730,8 +743,8 @@ def main() -> int:
             # Pinned anchor point A
             if anchor_sensor_pt is not None and anchor_temp is not None:
                 asx, asy = anchor_sensor_pt
-                ax = asx * scale + scale // 2
-                ay = asy * scale + scale // 2
+                ax = int(asx) * scale + scale // 2
+                ay = int(asy) * scale + scale // 2
                 cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
                 cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
                 draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1)
@@ -739,20 +752,20 @@ def main() -> int:
             # Cursor probe P and Delta-T line
             delta_str = "N/A"
             if hover_pos is not None and probe_temp is not None:
-                hx, hy = hover_pos
+                hx, hy = int(hover_pos[0]), int(hover_pos[1])
                 probe_label = f"P: {probe_temp:.2f} C"
                 if delta_temp is not None and anchor_sensor_pt is not None:
                     sign = "+" if delta_temp >= 0 else ""
                     delta_str = f"{sign}{delta_temp:.2f} C"
                     probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
-                    ax = anchor_sensor_pt[0] * scale + scale // 2
-                    ay = anchor_sensor_pt[1] * scale + scale // 2
+                    ax = int(anchor_sensor_pt[0]) * scale + scale // 2
+                    ay = int(anchor_sensor_pt[1]) * scale + scale // 2
                     cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
 
                 p_font = label_font * 0.95
-                (tw, th), _ = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
+                (tw, th), base = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
                 tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
-                ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - 6, hy + th + 12)
+                ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
                 draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
 
             if hud:
@@ -806,10 +819,6 @@ def main() -> int:
             else:
                 display_img = heatmap
 
-            if not fullscreen:
-                disp_h, disp_w = display_img.shape[:2]
-                cv2.resizeWindow(WINDOW_NAME, disp_w, disp_h)
-
             cv2.imshow(WINDOW_NAME, display_img)
 
             if recording and video_writer is not None:
@@ -837,9 +846,9 @@ def main() -> int:
                 min_tracker.reset()
                 scale_bounds.reset()
             elif action == "SCALE_UP" and not recording:
-                scale = min(5, scale + 1)
+                scale = int(min(5, scale + 1))
             elif action == "SCALE_DOWN" and not recording:
-                scale = max(1, scale - 1)
+                scale = int(max(1, scale - 1))
             elif action == "CONTRAST_UP":
                 alpha = min(3.0, round(alpha + 0.1, 1))
             elif action == "CONTRAST_DOWN":
@@ -880,6 +889,10 @@ def main() -> int:
                 fullscreen = not fullscreen
                 prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL
                 cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
+                if not fullscreen:
+                    cv2.destroyWindow(WINDOW_NAME)
+                    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+                    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
