@@ -5,7 +5,7 @@ with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
 auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json or --config),
 screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C and rotation,
 +/-90 & 180 deg rotation + H/V mirroring with automatic portrait/landscape window fitting,
-fixed-size left HUD sidebar with wrapped & clickable copyable SAVE/CONFIG paths,
+fixed-size left HUD sidebar with Unicode-safe wrapped & clickable copyable SAVE/CONFIG paths,
 FFC shutter freeze & stream freeze detection, pause/freeze frame (Space),
 A->P line temperature profile with min/max markers and status bar readout,
 PNG+NPY+CSV+JSON snapshots, time-paced video recording, calibration offset (+/-10 C),
@@ -206,23 +206,33 @@ def resolve_filesystem_path(path_arg: str, default_path: str) -> str:
     return os.path.abspath(os.path.expanduser(raw))
 
 
+def make_hud_path_font() -> QtGui.QFont:
+    font = QtGui.QFont()
+    font.setPixelSize(11)
+    font.setStyleStrategy(QtGui.QFont.PreferAntialias)
+    return font
+
+
+def qt_text_width(fm: QtGui.QFontMetrics, text: str) -> int:
+    if hasattr(fm, "horizontalAdvance"):
+        return int(fm.horizontalAdvance(text))
+    return int(fm.width(text))
+
+
 def wrap_path_lines(
     path_str: str,
     max_width_px: int,
-    font: int,
-    font_scale: float,
-    thickness: int = 1,
+    qfont: QtGui.QFont,
     max_lines: int = 4,
 ):
     """
-    Wraps a filesystem path onto multiple lines to fit within `max_width_px`,
-    preferring splits after '/' or '\\' and falling back to character splits for long segments.
+    Wraps a Unicode filesystem path onto multiple lines to fit within `max_width_px`,
+    measuring true glyph widths via QFontMetrics and preferring splits after '/' or '\\'.
     """
     if not path_str:
         return [""]
 
-    def text_w(s: str) -> int:
-        return cv2.getTextSize(s, font, font_scale, thickness)[0][0]
+    fm = QtGui.QFontMetrics(qfont)
 
     # Tokenize keeping path separators attached to the segment end
     tokens = []
@@ -239,7 +249,7 @@ def wrap_path_lines(
     line_buf = ""
     for tok in tokens:
         cand = line_buf + tok
-        if text_w(cand) <= max_width_px:
+        if qt_text_width(fm, cand) <= max_width_px:
             line_buf = cand
             continue
 
@@ -247,13 +257,13 @@ def wrap_path_lines(
             lines.append(line_buf)
             line_buf = ""
 
-        if text_w(tok) <= max_width_px:
+        if qt_text_width(fm, tok) <= max_width_px:
             line_buf = tok
         else:
             # Segment itself is wider than max_width_px -> split by characters
             chunk = ""
             for ch in tok:
-                if text_w(chunk + ch) <= max_width_px or not chunk:
+                if qt_text_width(fm, chunk + ch) <= max_width_px or not chunk:
                     chunk += ch
                 else:
                     lines.append(chunk)
@@ -268,12 +278,48 @@ def wrap_path_lines(
         tail_source = "".join(lines[max_lines - 1 :])
         # Keep the tail of the path so the filename / final folder remains visible
         trimmed = tail_source
-        while trimmed and text_w("..." + trimmed) > max_width_px:
+        while trimmed and qt_text_width(fm, "..." + trimmed) > max_width_px:
             trimmed = trimmed[1:]
         kept.append("..." + trimmed if trimmed else "...")
         return kept
 
     return lines or [path_str]
+
+
+def render_path_lines_bgr(
+    lines,
+    width: int,
+    line_h: int,
+    qfont: QtGui.QFont,
+    bg_bgr: tuple,
+    fg_bgr: tuple,
+) -> np.ndarray:
+    """Renders Unicode path lines onto a BGR NumPy buffer via QPainter on Format_RGB32."""
+    w = max(1, int(width))
+    h = max(1, len(lines) * int(line_h))
+    bg_qcolor = QtGui.QColor(int(bg_bgr[2]), int(bg_bgr[1]), int(bg_bgr[0]))
+    fg_qcolor = QtGui.QColor(int(fg_bgr[2]), int(fg_bgr[1]), int(fg_bgr[0]))
+
+    qimg = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
+    qimg.fill(bg_qcolor)
+
+    painter = QtGui.QPainter(qimg)
+    try:
+        painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        painter.setFont(qfont)
+        painter.setPen(fg_qcolor)
+        for idx, pline in enumerate(lines):
+            rect = QtCore.QRect(0, idx * int(line_h), w, int(line_h))
+            painter.drawText(rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, pline)
+    finally:
+        painter.end()
+
+    bpl = qimg.bytesPerLine()
+    raw_bytes = qimg.constBits().asstring(h * bpl)
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, bpl))[:, : w * 4].reshape((h, w, 4))
+    if sys.byteorder == "little":
+        return np.ascontiguousarray(arr[:, :, :3])
+    return np.ascontiguousarray(arr[:, :, 3:0:-1])
 
 
 def build_dark_palette() -> QtGui.QPalette:
@@ -1696,13 +1742,12 @@ def render_colorbar_panel(
 def compute_hud_layout(sections_structure, path_items=None) -> dict:
     """
     Computes constant, scale-invariant left HUD dimensions (width, minimum required height,
-    wrapped path lines, and font/line metrics) so the left panel never shrinks or clips vertically.
+    Unicode wrapped path lines, and font/line metrics) so the left panel never shrinks or clips vertically.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     font_scale = 0.40  # 0.8x of legacy 0.50
     hdr_scale = 0.35
-    path_scale = 0.34
 
     pad_x, pad_y = 10, 5
     col_gap, key_gap = 8, 12
@@ -1713,7 +1758,6 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
     (key_tmpl_w, key_h), key_b = cv2.getTextSize("L/LT-RT", font, font_scale, thickness)
     (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/RMB", font, font_scale, thickness)
     (_, hdr_h), hdr_base = cv2.getTextSize("METROLOGY", font, hdr_scale, thickness)
-    (_, path_h), path_base = cv2.getTextSize("/Ag", font, path_scale, thickness)
 
     max_lbl_w = lbl_tmpl_w
     max_val_w = val_tmpl_w
@@ -1738,7 +1782,6 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
 
     line_h = max(13, max_ascent + max_descent + row_pad)
     hdr_line_h = max(11, hdr_h + hdr_base + hdr_pad)
-    path_line_h = max(11, path_h + path_base + 2)
     right_block_w = max(max_val_w + key_gap + max_key_w, max_valueless_key_w)
     panel_w = pad_x * 2 + max_lbl_w + col_gap + right_block_w
 
@@ -1746,14 +1789,18 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
     num_sections = len(sections_structure)
     num_seps = max(0, num_sections - 1)
 
+    path_qfont = make_hud_path_font()
+    path_fm = QtGui.QFontMetrics(path_qfont)
+    path_line_h = max(13, path_fm.height() + 1)
     path_inner_pad_x = 4
     path_max_text_w = max(80, int(panel_w) - pad_x * 2 - path_inner_pad_x * 2)
+
     wrapped_paths = []
     paths_total_h = 0
     if path_items:
         paths_total_h += 4  # gap above path cards inside SYSTEM
         for key, label, full_path, dimmed in path_items:
-            lines = wrap_path_lines(full_path, path_max_text_w, font, path_scale, thickness, max_lines=4)
+            lines = wrap_path_lines(full_path, path_max_text_w, path_qfont, max_lines=4)
             wrapped_paths.append(
                 {
                     "key": key,
@@ -1779,7 +1826,7 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
         "min_h": int(min_required_h),
         "font_scale": font_scale,
         "hdr_scale": hdr_scale,
-        "path_scale": path_scale,
+        "path_qfont": path_qfont,
         "pad_x": pad_x,
         "pad_y": pad_y,
         "col_gap": col_gap,
@@ -1790,12 +1837,11 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
         "line_h": line_h,
         "hdr_h": hdr_h,
         "hdr_line_h": hdr_line_h,
-        "path_h": path_h,
-        "path_base": path_base,
         "path_line_h": path_line_h,
         "path_inner_pad_x": path_inner_pad_x,
         "sep_gap": sep_gap,
         "wrapped_paths": wrapped_paths,
+        "path_img_cache": {},
     }
 
 
@@ -1815,7 +1861,7 @@ def render_hud_panel(
     panel_w = hud_layout["panel_w"]
     font_scale = hud_layout["font_scale"]
     hdr_scale = hud_layout["hdr_scale"]
-    path_scale = hud_layout["path_scale"]
+    path_qfont = hud_layout["path_qfont"]
     pad_x = hud_layout["pad_x"]
     pad_y = hud_layout["pad_y"]
     col_gap = hud_layout["col_gap"]
@@ -1826,12 +1872,11 @@ def render_hud_panel(
     line_h = hud_layout["line_h"]
     hdr_h = hud_layout["hdr_h"]
     hdr_line_h = hud_layout["hdr_line_h"]
-    path_h = hud_layout["path_h"]
-    path_base = hud_layout["path_base"]
     path_line_h = hud_layout["path_line_h"]
     path_inner_pad_x = hud_layout["path_inner_pad_x"]
     sep_gap = hud_layout["sep_gap"]
     wrapped_paths = hud_layout.get("wrapped_paths", [])
+    path_img_cache = hud_layout.get("path_img_cache")
 
     panel_h = max(int(height), hud_layout["min_h"])
     panel = np.zeros((panel_h, panel_w, 3), dtype=np.uint8)
@@ -1906,12 +1951,30 @@ def render_hud_panel(
             badge_x = box_x1 - path_inner_pad_x - bw
             cv2.putText(panel, badge_txt, (badge_x, hdr_text_y), font, hdr_scale, badge_col, thickness, cv2.LINE_AA)
 
-            line_y = box_y0 + line_h
-            path_col = (145, 150, 160) if (dimmed and not is_hovered and not is_copied) else ((240, 245, 255) if is_hovered else (210, 216, 226))
-            for pline in lines:
-                py_text = line_y + (path_line_h - (path_h + path_base)) // 2 + path_h
-                cv2.putText(panel, pline, (hdr_text_x, py_text), font, path_scale, path_col, thickness, cv2.LINE_AA)
-                line_y += path_line_h
+            path_col = (
+                (145, 150, 160)
+                if (dimmed and not is_hovered and not is_copied)
+                else ((240, 245, 255) if is_hovered else (210, 216, 226))
+            )
+            inner_w = (box_x1 - path_inner_pad_x) - hdr_text_x + 1
+            cache_key = (key, is_hovered, is_copied, inner_w)
+            if path_img_cache is not None and cache_key in path_img_cache:
+                lines_bgr = path_img_cache[cache_key]
+            else:
+                lines_bgr = render_path_lines_bgr(
+                    lines,
+                    width=inner_w,
+                    line_h=path_line_h,
+                    qfont=path_qfont,
+                    bg_bgr=bg_col,
+                    fg_bgr=path_col,
+                )
+                if path_img_cache is not None:
+                    path_img_cache[cache_key] = lines_bgr
+
+            y_img0 = box_y0 + line_h
+            y_img1 = y_img0 + lines_bgr.shape[0]
+            panel[y_img0:y_img1, hdr_text_x : hdr_text_x + inner_w] = lines_bgr
 
             copy_hitboxes[key] = (
                 QtCore.QRect(box_x0, box_y0, box_x1 - box_x0 + 1, box_y1 - box_y0 + 1),
@@ -2209,7 +2272,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._desired_scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
         self.scale = self._desired_scale
 
-        # Precompute fixed HUD dimensions & minimum required height (including wrapped paths)
+        # Precompute fixed HUD dimensions & minimum required height (including wrapped Unicode paths)
         sample_sections = self._build_hud_sections(auto_thr=1.0, iso_pct=0.0, cmap_name="JET")
         cfg_label = "CONFIG (OFF)" if self.args.no_profile else "CONFIG PATH"
         path_items = [
