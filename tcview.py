@@ -462,17 +462,17 @@ class TC001HardwareBridge:
         self._cmd_mod = None
         self._dev = None
         self._gain_mode = 1  # 1 = High Gain (-20..150 C), 0 = Low Gain (150..550 C)
-        self._available = None
+        self._module_available = True
         try:
             if importlib.util.find_spec("P2Pro") is None:
-                self._available = False
+                self._module_available = False
         except Exception:
-            self._available = False
+            self._module_available = False
 
     def _ensure_connected(self):
         if self._dev is not None:
             return True, None
-        if self._available is False:
+        if not self._module_available:
             return False, "GAIN CTRL NEEDS P2Pro_cmd + pyusb"
         try:
             import P2Pro.P2Pro_cmd as p2_cmd  # type: ignore
@@ -485,18 +485,17 @@ class TC001HardwareBridge:
                     self._gain_mode = int(cur)
             except Exception:
                 pass
-            self._available = True
             return True, None
         except ImportError:
-            self._available = False
+            self._module_available = False
+            self._dev = None
             return False, "GAIN CTRL NEEDS P2Pro_cmd + pyusb"
         except Exception:
-            self._available = False
             self._dev = None
             return False, "GAIN CTRL: USB PERMISSION / DEVICE ERR"
 
     def gain_label(self) -> str:
-        if self._available is False:
+        if not self._module_available:
             return "HIGH (SW)"
         return "HIGH" if self._gain_mode == 1 else "LOW"
 
@@ -1717,11 +1716,17 @@ def render_colorbar_panel(
     else:
         tick_pairs = [(deg_c, float(deg_c)) for deg_c in range(t_max_int, t_min_int - 1, -1)]
 
+    bottom_y = temp_c_to_y(tick_pairs[-1][1]) if tick_pairs else y1
+    last_idx = len(tick_pairs) - 1
+
     for idx_tick, (deg_lbl, deg_c) in enumerate(tick_pairs):
         ty = temp_c_to_y(deg_c)
         cv2.line(panel, (bar_x0 - 4, ty), (bar_x0, ty), (210, 210, 210), 1)
-        is_edge = idx_tick == 0 or idx_tick == (len(tick_pairs) - 1)
-        if last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap or is_edge:
+        is_first = idx_tick == 0
+        is_last = idx_tick == last_idx
+        fits_prev = last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap
+        fits_bottom = abs(bottom_y - ty) >= min_px_gap
+        if is_first or is_last or (fits_prev and fits_bottom):
             lbl = f"{deg_lbl}"
             (tw, th), base = cv2.getTextSize(lbl, font, f_scale, 1)
             tx = max(3, bar_x0 - 7 - tw)
@@ -1761,7 +1766,7 @@ def compute_hud_layout(sections_structure, path_items=None) -> dict:
     row_pad, hdr_pad, sep_gap = 2, 2, 2
 
     (lbl_tmpl_w, lbl_h), lbl_b = cv2.getTextSize("LINE PROFILE", font, font_scale, thickness)
-    (val_tmpl_w, val_h), val_b = cv2.getTextSize(">=500.0K (100.0%)", font, font_scale, thickness)
+    (val_tmpl_w, val_h), val_b = cv2.getTextSize("550.0+-10.0K (100.0%)", font, font_scale, thickness)
     (key_tmpl_w, key_h), key_b = cv2.getTextSize("L/LT-RT", font, font_scale, thickness)
     (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/RMB", font, font_scale, thickness)
     (_, hdr_h), hdr_base = cv2.getTextSize("METROLOGY", font, hdr_scale, thickness)
@@ -2410,10 +2415,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if self.recording and self.last_display_img is not None:
             h, w = self.last_display_img.shape[:2]
             self._expected_size = (w, h)
-            self.setMinimumSize(w, h)
-            self.setMaximumSize(w, h)
+            self._programmatic_resize = True
+            try:
+                self.setMinimumSize(w, h)
+                self.setMaximumSize(w, h)
+                if center:
+                    self._place_window_centered(w, h)
+            finally:
+                self._programmatic_resize = False
             if center:
-                self._place_window_centered(w, h)
                 self._center_timer.start(45)
             return
 
@@ -2423,11 +2433,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         target_h = max(min_h, min(max_h, target_h))
 
         self._expected_size = (target_w, target_h)
-        self.setMinimumSize(min_w, min_h)
-        self.setMaximumSize(max_w, max_h)
-
         self._programmatic_resize = True
         try:
+            self.setMinimumSize(min_w, min_h)
+            self.setMaximumSize(max_w, max_h)
             self.resize(target_w, target_h)
             if center:
                 self._place_window_centered(target_w, target_h)
@@ -3058,9 +3067,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     export_csv=not self.args.no_csv,
                     metadata=meta,
                 )
-                self.last_snap_str = snap_res
-                if not ok:
-                    self._set_alert("SNAPSHOT WRITE ERROR")
+                if ok:
+                    self.last_snap_str = snap_res
+                else:
+                    self._set_alert(f"SNAPSHOT {snap_res}")
         elif action == "REC_START" and not self.recording:
             if self.last_display_img is not None:
                 disp_h, disp_w = self.last_display_img.shape[:2]
