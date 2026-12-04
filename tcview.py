@@ -16,7 +16,8 @@ Strict processing pipeline:
                     cursor P, delta-T, and ROI stats
   6. VISUAL STAGE : Float32 normalization + contrast + cubic upscale + scale-consistent blur,
                     isotherm fill & contour overlay, non-overlapping left structured HUD panel,
-                    synchronized right colorbar LUT, dark status bar, and fullscreen Qt scaling
+                    synchronized right colorbar LUT, split left/right dark status bar,
+                    and fullscreen Qt scaling
 """
 
 import argparse
@@ -74,8 +75,6 @@ PHYSICAL_KEY_GROUPS = {
     "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
     "COLORBAR": {ord("k"), ord("K"), ord("л"), ord("Л")},
     "SCALE_LOCK": {ord("l"), ord("L"), ord("д"), ord("Д")},
-    "CLEAR_ANCHOR": {ord("g"), ord("G"), ord("п"), ord("П")},
-    "CLEAR_ROI": {ord("u"), ord("U"), ord("г"), ord("Г")},
     "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
     "HUD": {ord("h"), ord("H"), ord("р"), ord("Р")},
     "SNAPSHOT": {ord("p"), ord("P"), ord("з"), ord("З")},
@@ -97,7 +96,6 @@ KEYBINDINGS_LINES = [
     "B     : TOGGLE 3X3 BILATERAL FILTER",
     "K     : TOGGLE RIGHT COLORBAR PANEL",
     "L     : LOCK / UNLOCK SCALE BOUNDS",
-    "G / U : CLEAR POINT A / CLEAR ROI",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE LEFT HUD PANEL",
     "P     : SNAPSHOT PNG + TEMP MATRIX (.NPY)",
@@ -515,9 +513,10 @@ def print_terminal_help():
     print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
-    print("  LMB         : SET ANCHOR POINT A FOR DELTA-T")
+    print("  LMB         : SET ANCHOR POINT A")
+    print("  RMB         : CLEAR ANCHOR POINT A")
     print("  SHIFT + LMB : DRAG ROI BOX (MIN / AVG / MAX)")
-    print("  RMB         : CLEAR ANCHOR A (OR ROI IF NO ANCHOR)")
+    print("  SHIFT + RMB : CLEAR ROI BOX")
     print("================================================\n")
 
 
@@ -802,6 +801,7 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
 
 def render_status_bar(
     width: int,
+    avg_temp: float,
     min_temp: float,
     max_temp: float,
     center_temp: float,
@@ -816,13 +816,15 @@ def render_status_bar(
     alert_text: str = None,
 ) -> np.ndarray:
     """
-    Renders a dark bottom status strip showing MIN, MAX, CENTER, CURSOR,
-    POINT A, DELTA, active Isotherm and ROI stats.
+    Renders a dark bottom status strip:
+      - Left  : (alert), AVG, MIN, MAX, CTR, CUR, ISO
+      - Right : A, dT, ROI
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.44 if width >= 640 else 0.35
     thickness = 1
 
+    avg_str = f"AVG:{avg_temp:.2f}C"
     min_str = f"MIN:{min_temp:.2f}C"
     max_str = f"MAX:{max_temp:.2f}C"
     ctr_str = f"CTR:{center_temp:.2f}C"
@@ -834,40 +836,74 @@ def render_status_bar(
     else:
         dlt_str = "dT:N/A"
 
-    items = [
+    if roi_stats is not None:
+        r_min, r_avg, r_max = roi_stats
+        roi_str = f"ROI:{r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C"
+        roi_col = (255, 210, 120)
+    else:
+        roi_str = "ROI:N/A"
+        roi_col = (170, 170, 170)
+
+    left_items = [
+        (avg_str, (230, 238, 250)),
         (min_str, (120, 200, 255)),
         (max_str, (90, 120, 255)),
         (ctr_str, (0, 255, 255)),
         (cur_str, (120, 255, 120)),
-        (pt_a_str, (0, 220, 255)),
-        (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
     ]
     if iso_mode != "off" and iso_temp is not None:
         if iso_mode == "above":
             iso_str = f"ISO>={iso_temp:.1f}C({iso_pct:.1f}%)"
         else:
             iso_str = f"ISO:{iso_temp:.1f}+-{iso_band:.1f}C({iso_pct:.1f}%)"
-        items.append((iso_str, (120, 255, 140)))
-    if roi_stats is not None:
-        r_min, r_avg, r_max = roi_stats
-        items.append((f"ROI:{r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C", (255, 210, 120)))
+        left_items.append((iso_str, (120, 255, 140)))
     if alert_text:
-        items = [(alert_text, (80, 80, 255))] + items
+        left_items = [(alert_text, (80, 80, 255))] + left_items
 
-    (_, lh), lbase = cv2.getTextSize("MIN:00.00C", font, f_scale, thickness)
+    right_items = [
+        (pt_a_str, (0, 220, 255) if point_a_temp is not None else (170, 170, 170)),
+        (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
+        (roi_str, roi_col),
+    ]
+
+    (_, lh), lbase = cv2.getTextSize("AVG:00.00C", font, f_scale, thickness)
     bar_h = max(24, lh + lbase + 12)
     bar = np.zeros((bar_h, int(width), 3), dtype=np.uint8)
     bar[:, :] = (14, 14, 16)
     cv2.line(bar, (0, 0), (int(width) - 1, 0), (55, 55, 62), 1)
 
-    x_cursor = 10
+    pad_x = 10
+    gap = 14
     y_baseline = int((bar_h + lh - lbase) // 2) + 1
-    for txt, col in items:
+
+    # Always reserve room for the first left item (AVG or alert) before placing right-aligned block
+    first_left_w = cv2.getTextSize(left_items[0][0], font, f_scale, thickness)[0][0]
+    min_right_x = pad_x + first_left_w + gap
+
+    placed_right = []
+    rx_cursor = int(width) - pad_x
+    for txt, col in reversed(right_items):
         (tw, _), _ = cv2.getTextSize(txt, font, f_scale, thickness)
-        if x_cursor + tw + 8 > int(width):
+        x_start = rx_cursor - tw
+        if x_start < min_right_x:
+            break
+        placed_right.append((x_start, txt, col))
+        rx_cursor = x_start - gap
+
+    left_limit_x = (rx_cursor + gap - gap) if placed_right else (int(width) - pad_x)
+    if placed_right:
+        left_limit_x = placed_right[-1][0] - gap
+
+    x_cursor = pad_x
+    for txt, col in left_items:
+        (tw, _), _ = cv2.getTextSize(txt, font, f_scale, thickness)
+        if x_cursor + tw > left_limit_x:
             break
         cv2.putText(bar, txt, (x_cursor, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
-        x_cursor += tw + 14
+        x_cursor += tw + gap
+
+    for x_start, txt, col in placed_right:
+        cv2.putText(bar, txt, (x_start, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
 
     return bar
 
@@ -1028,10 +1064,12 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
     (lbl_tmpl_w, _), _ = cv2.getTextSize("EMISSIVITY", font, font_scale, thickness)
     (val_tmpl_w, _), _ = cv2.getTextSize(">=100.0C (100.0%)", font, font_scale, thickness)
     (key_tmpl_w, _), _ = cv2.getTextSize("I/J-N", font, font_scale, thickness)
+    (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/SHFT+RMB", font, font_scale, thickness)
 
     max_lbl_w = lbl_tmpl_w
     max_val_w = val_tmpl_w
     max_key_w = key_tmpl_w
+    max_valueless_key_w = wide_hint_w
     max_ascent = 0
     max_descent = 0
 
@@ -1041,8 +1079,11 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
             (vw, vh), vb = cv2.getTextSize(val_txt, font, font_scale, thickness)
             (kw, kh), kb = cv2.getTextSize(key_txt, font, font_scale, thickness)
             max_lbl_w = max(max_lbl_w, lw)
-            max_val_w = max(max_val_w, vw)
-            max_key_w = max(max_key_w, kw)
+            if val_txt:
+                max_val_w = max(max_val_w, vw)
+                max_key_w = max(max_key_w, kw)
+            else:
+                max_valueless_key_w = max(max_valueless_key_w, kw)
             max_ascent = max(max_ascent, lh, vh, kh)
             max_descent = max(max_descent, lb, vb, kb)
 
@@ -1050,7 +1091,8 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
     line_h = max(9, max_ascent + max_descent + row_pad)
     hdr_line_h = max(10, hdr_h + hdr_base + hdr_pad)
 
-    panel_w = pad_x * 2 + max_lbl_w + col_gap + max_val_w + key_gap + max_key_w
+    right_block_w = max(max_val_w + key_gap + max_key_w, max_valueless_key_w)
+    panel_w = pad_x * 2 + max_lbl_w + col_gap + right_block_w
     panel = np.zeros((int(height), int(panel_w), 3), dtype=np.uint8)
     panel[:, :] = (16, 16, 18)
     cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (60, 60, 66), 1)
@@ -1084,7 +1126,8 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
                 cv2.putText(panel, val_txt, (x_val, y_pos), font, font_scale, val_color, thickness, cv2.LINE_AA)
             if key_txt:
                 (kw, _), _ = cv2.getTextSize(key_txt, font, font_scale, thickness)
-                kx = max(x_val + max_val_w + 4, x_key_right - kw)
+                min_kx = (x_val + max_val_w + 4) if val_txt else (x_lbl + max_lbl_w + col_gap)
+                kx = max(min_kx, x_key_right - kw)
                 cv2.putText(panel, key_txt, (kx, y_pos), font, font_scale, (135, 185, 240), thickness, cv2.LINE_AA)
 
             y_cursor += line_h
@@ -1100,10 +1143,11 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 
     mouse_moved = QtCore.pyqtSignal(int, int)
     anchor_set = QtCore.pyqtSignal(int, int)
-    anchor_or_roi_cleared = QtCore.pyqtSignal()
+    anchor_cleared = QtCore.pyqtSignal()
     roi_drag_started = QtCore.pyqtSignal(int, int)
     roi_drag_updated = QtCore.pyqtSignal(int, int)
     roi_drag_finished = QtCore.pyqtSignal(int, int)
+    roi_cleared = QtCore.pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1203,7 +1247,10 @@ class DarkCanvasWidget(QtWidgets.QWidget):
                     self.anchor_set.emit(mapped[0], mapped[1])
         elif event.button() == QtCore.Qt.RightButton:
             self._dragging_roi = False
-            self.anchor_or_roi_cleared.emit()
+            if event.modifiers() & QtCore.Qt.ShiftModifier:
+                self.roi_cleared.emit()
+            else:
+                self.anchor_cleared.emit()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent):
@@ -1286,10 +1333,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         self.canvas.mouse_moved.connect(self._on_mouse_move)
         self.canvas.anchor_set.connect(self._on_anchor_set)
-        self.canvas.anchor_or_roi_cleared.connect(self._on_anchor_or_roi_clear)
+        self.canvas.anchor_cleared.connect(self._on_anchor_clear)
         self.canvas.roi_drag_started.connect(self._on_roi_drag_start)
         self.canvas.roi_drag_updated.connect(self._on_roi_drag_update)
         self.canvas.roi_drag_finished.connect(self._on_roi_drag_finish)
+        self.canvas.roi_cleared.connect(self._on_roi_clear)
 
         self.worker.frame_available.connect(self.on_frame_available)
         self.worker.status_changed.connect(self.on_camera_status)
@@ -1355,11 +1403,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             sy = max(0, min(SENSOR_H - 1, hy // self.scale))
             self.anchor_sensor_pt = (sx, sy)
 
-    def _on_anchor_or_roi_clear(self):
-        if self.anchor_sensor_pt is not None:
-            self.anchor_sensor_pt = None
-        else:
-            self.roi_sensor_rect = None
+    def _on_anchor_clear(self):
+        self.anchor_sensor_pt = None
+
+    def _on_roi_clear(self):
+        self.roi_sensor_rect = None
+        self._roi_drag_start = None
+        self._roi_drag_cur = None
 
     def _display_to_sensor_clamped(self, x: int, y: int):
         hx = int(x) - self.last_hud_w
@@ -1524,10 +1574,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.colorbar_enabled = not self.colorbar_enabled
         elif action == "SCALE_LOCK":
             self.scale_bounds.set_locked(not self.scale_bounds.locked)
-        elif action == "CLEAR_ANCHOR":
-            self.anchor_sensor_pt = None
-        elif action == "CLEAR_ROI":
-            self.roi_sensor_rect = None
         elif action == "HUD":
             if self.recording:
                 self._set_alert("STOP REC TO TOGGLE HUD", 2.0)
@@ -1566,17 +1612,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
     def _build_hud_sections(
         self,
-        avg_temp: float,
-        anchor_temp,
-        delta_str: str,
-        roi_stats,
         auto_thr: float,
         iso_pct: float,
         cmap_name: str,
     ):
-        anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
-        roi_hud = f"{roi_stats[0]:.1f}/{roi_stats[1]:.1f}/{roi_stats[2]:.1f}C" if roi_stats is not None else "SHIFT+LMB"
-
         if self.markers_enabled:
             markers_val = f"ON (AUTO {auto_thr:.1f}C)"
             markers_col = (80, 255, 160)
@@ -1605,10 +1644,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             (
                 "METROLOGY",
                 [
-                    ("AVG TEMP", f"{avg_temp:.2f} C", "", (0, 255, 255)),
-                    ("ANCHOR A", anchor_hud, "G", (0, 220, 255) if anchor_temp is not None else (165, 165, 175)),
-                    ("DELTA T", delta_str, "", (120, 255, 120) if delta_str != "N/A" else (165, 165, 175)),
-                    ("ROI BOX", roi_hud, "U", (255, 210, 120) if roi_stats is not None else (165, 165, 175)),
+                    ("ANCHOR A", "", "LMB/RMB", (165, 165, 175)),
+                    ("ROI BOX", "", "SHFT+LMB/SHFT+RMB", (165, 165, 175)),
                     ("EMISSIVITY", f"{self.emissivity:.2f}", "E-Q", (80, 255, 160) if self.emissivity < 0.999 else (0, 255, 255)),
                 ],
             ),
@@ -1803,13 +1840,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             )
 
         # Cursor probe P and Delta-T line (in heatmap coordinates)
-        delta_str = "N/A"
         if hover_hm_pos is not None and probe_temp is not None:
             hx, hy = hover_hm_pos
             probe_label = f"P: {probe_temp:.2f} C"
             if delta_temp is not None and self.anchor_sensor_pt is not None:
                 sign = "+" if delta_temp >= 0 else ""
-                delta_str = f"{sign}{delta_temp:.2f} C"
                 probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
                 ax = int(self.anchor_sensor_pt[0]) * self.scale + half_px
                 ay = int(self.anchor_sensor_pt[1]) * self.scale + half_px
@@ -1828,10 +1863,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         main_parts = []
         if self.hud:
             sections = self._build_hud_sections(
-                avg_temp=avg_temp,
-                anchor_temp=anchor_temp,
-                delta_str=delta_str,
-                roi_stats=roi_stats,
                 auto_thr=auto_thr,
                 iso_pct=iso_pct,
                 cmap_name=cmap_name,
@@ -1875,6 +1906,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         status_bar = render_status_bar(
             width=main_scene.shape[1],
+            avg_temp=avg_temp,
             min_temp=disp_min,
             max_temp=disp_max,
             center_temp=center_temp,
