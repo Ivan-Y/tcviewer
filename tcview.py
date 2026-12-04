@@ -3,12 +3,13 @@
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
 auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json),
-screen-aware 2X..5X mouse-resizable scaling, fixed-size left HUD sidebar,
-FFC shutter freeze & stream freeze detection, pause/freeze frame (Space),
-A->P line temperature profile with min/max markers & status bar readout,
-PNG+NPY+CSV+JSON snapshots, time-paced video recording, calibration offset (+/-10 C),
-emissivity & T_refl, Celsius/Kelvin switching, gamma + contrast + Gaussian blur (0.0..2.0),
-isotherm + alarm, locked scale range shifting, ROI stats, and High/Low gain bridge.
+screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C hotkeys,
+fixed-size left HUD sidebar, FFC shutter freeze & stream freeze detection,
+pause/freeze frame (Space), A->P line temperature profile with min/max markers
+and status bar readout, PNG+NPY+CSV+JSON snapshots, time-paced video recording,
+calibration offset (+/-10 C), emissivity & T_refl, Celsius/Kelvin switching,
+gamma + contrast + Gaussian blur (0.0..2.0 step 0.5), isotherm + alarm,
+locked scale range shifting, ROI stats, and optional High/Low gain bridge.
 """
 
 import argparse
@@ -116,7 +117,7 @@ PHYSICAL_KEY_GROUPS = {
 KEYBINDINGS_LINES = [
     "A - Z   : BLUR + / - 0.5 (0.0..2.0, VISUAL ONLY)",
     "S       : TOGGLE MIN / MAX MARKERS (AUTO THRESHOLD)",
-    "D - C   : SCALE + / - (2X..5X, ALSO MOUSE RESIZE / WHEEL)",
+    "D - C   : SCALE + / - (2X..5X + CENTER WINDOW, ALSO MOUSE RESIZE / WHEEL)",
     "F - V   : CONTRAST + / - (VISUAL ONLY)",
     "1 - 2   : GAMMA - / + 0.1 (0.4..2.2, VISUAL ONLY)",
     "T - Y   : TEMPNR FRAMES (1=OFF, 2, 3, 4..256)",
@@ -1810,6 +1811,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.last_clean_img = None
 
         self._programmatic_resize = False
+        self._expected_size = None
 
         self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
         self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
@@ -1829,6 +1831,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._snap_timer = QtCore.QTimer(self)
         self._snap_timer.setSingleShot(True)
         self._snap_timer.timeout.connect(self._snap_window_to_aspect)
+
+        self._center_timer = QtCore.QTimer(self)
+        self._center_timer.setSingleShot(True)
+        self._center_timer.timeout.connect(self._recenter_to_expected)
 
         self.canvas.mouse_moved.connect(self._on_mouse_move)
         self.canvas.mouse_left.connect(self._on_mouse_left)
@@ -1914,13 +1920,25 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         max_h = max_hm_h + STATUS_BAR_H
         return (min_w, min_h), (max_w, max_h)
 
+    def _recenter_to_expected(self):
+        if self.fullscreen:
+            return
+        target_w, target_h = self._expected_size or self._expected_window_size()
+        self._place_window_centered(target_w, target_h)
+
     def _apply_window_constraints(self, center: bool = False):
         if self.fullscreen:
             return
+        self._snap_timer.stop()
+
         if self.recording and self.last_display_img is not None:
             h, w = self.last_display_img.shape[:2]
+            self._expected_size = (w, h)
             self.setMinimumSize(w, h)
             self.setMaximumSize(w, h)
+            if center:
+                self._place_window_centered(w, h)
+                self._center_timer.start(45)
             return
 
         (min_w, min_h), (max_w, max_h) = self._window_min_max_sizes()
@@ -1928,22 +1946,26 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         target_w = max(min_w, min(max_w, target_w))
         target_h = max(min_h, min(max_h, target_h))
 
+        self._expected_size = (target_w, target_h)
         self.setMinimumSize(min_w, min_h)
         self.setMaximumSize(max_w, max_h)
 
         self._programmatic_resize = True
         try:
             self.resize(target_w, target_h)
+            if center:
+                self._place_window_centered(target_w, target_h)
         finally:
             self._programmatic_resize = False
 
         if center:
-            QtCore.QTimer.singleShot(40, lambda: self._place_window_centered(target_w, target_h))
+            self._center_timer.start(45)
 
     def _snap_window_to_aspect(self):
         if self.fullscreen or self.recording:
             return
         target_w, target_h = self._expected_window_size()
+        self._expected_size = (target_w, target_h)
         if self.width() != target_w or self.height() != target_h:
             self._programmatic_resize = True
             try:
@@ -1958,6 +1980,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         new_w = int(event.size().width())
         new_h = int(event.size().height())
+        if self._expected_size is not None and (new_w, new_h) == self._expected_size:
+            return
+
         old = event.oldSize()
         dw = abs(new_w - old.width()) if old.isValid() else 1
         dh = abs(new_h - old.height()) if old.isValid() else 1
@@ -2143,9 +2168,6 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         pos_y = avail.y() + max(0, (avail.height() - (int(height) + extra_h)) // 2)
 
         self.move(int(pos_x), int(pos_y))
-        wh = self.windowHandle()
-        if wh is not None:
-            wh.setPosition(int(pos_x), int(pos_y))
         return int(pos_x), int(pos_y)
 
     def _set_scale_and_apply(self, new_scale: float, center: bool = False):
@@ -2174,6 +2196,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
+            self._snap_timer.stop()
+            self._center_timer.stop()
             self.setMinimumSize(0, 0)
             self.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
             self.showFullScreen()
@@ -2881,6 +2905,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             save_user_profile(self._export_profile_dict(), PROFILE_PATH)
         self.offline_timer.stop()
         self._snap_timer.stop()
+        self._center_timer.stop()
         if self.video_writer is not None:
             self.video_writer.release()
             self.video_writer = None
