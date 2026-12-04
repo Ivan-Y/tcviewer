@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
-Includes adjustable multi-frame temporal denoising (up to 3 seconds at 25 fps),
+Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
 stabilized min/max markers, cursor temperature readout, single-column HUD,
 and layout-independent US QWERTY hotkey handling.
 """
@@ -31,7 +31,8 @@ COLORMAPS = [
 SENSOR_W = 256
 SENSOR_H = 192
 FPS = 25.0
-MAX_TEMPORAL_FRAMES = 75  # 3.0 seconds at 25 fps
+TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+MAX_TEMPORAL_FRAMES = TEMPORAL_PRESETS[-1]
 WINDOW_NAME = "Thermal"
 
 # US QWERTY physical key codes + same-key Cyrillic equivalents for layout independence
@@ -60,7 +61,7 @@ KEYBINDINGS_LINES = [
     "S - X : THRESHOLD + / -",
     "D - C : SCALE + / -",
     "F - V : CONTRAST + / -",
-    "T - Y : TEMPNR FRAMES + / -",
+    "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE HUD",
     "P     : SNAPSHOT PNG",
@@ -73,12 +74,28 @@ KEYBINDINGS_LINES = [
 def match_action(raw_key: int):
     if raw_key < 0:
         return None
-    # Check full keycode first (for X11 keysyms like 0xFF1B) and low 8/16-bit character codes
     candidates = {raw_key, raw_key & 0xFF, raw_key & 0xFFFF}
     for action, codes in PHYSICAL_KEY_GROUPS.items():
         if candidates & codes:
             return action
     return None
+
+
+def nearest_temporal_preset(value: int) -> int:
+    return min(TEMPORAL_PRESETS, key=lambda p: abs(p - int(value)))
+
+
+def step_temporal_frames(current: int, direction: int) -> int:
+    if direction > 0:
+        for p in TEMPORAL_PRESETS:
+            if p > current:
+                return p
+        return TEMPORAL_PRESETS[-1]
+    else:
+        for p in reversed(TEMPORAL_PRESETS):
+            if p < current:
+                return p
+        return TEMPORAL_PRESETS[0]
 
 
 class ExtremumTracker:
@@ -123,14 +140,14 @@ class ExtremumTracker:
 class TemporalTempFilter:
     """Motion-aware temporal filter parameterized by equivalent frame window N."""
 
-    def __init__(self, num_frames: int = 15, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
-        self.num_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+    def __init__(self, num_frames: int = 16, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
+        self.num_frames = nearest_temporal_preset(num_frames)
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = float(delta_thresh)
         self.state = None
 
     def set_frames(self, num_frames: int):
-        new_val = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+        new_val = nearest_temporal_preset(num_frames)
         if new_val != self.num_frames:
             self.num_frames = new_val
             if self.num_frames == 1:
@@ -164,14 +181,14 @@ class TemporalTempFilter:
 class TemporalImageFilter:
     """Motion-aware temporal filter on BGR frames parameterized by frame window N."""
 
-    def __init__(self, num_frames: int = 15, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
-        self.num_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+    def __init__(self, num_frames: int = 16, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
+        self.num_frames = nearest_temporal_preset(num_frames)
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = float(delta_thresh)
         self.state = None
 
     def set_frames(self, num_frames: int):
-        new_val = max(1, min(MAX_TEMPORAL_FRAMES, int(num_frames)))
+        new_val = nearest_temporal_preset(num_frames)
         if new_val != self.num_frames:
             self.num_frames = new_val
             if self.num_frames == 1:
@@ -222,8 +239,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--temp-frames",
         type=int,
-        default=15,
-        help="Temporal denoise averaging window in frames (1=OFF .. 75=3.0s at 25fps)",
+        default=16,
+        help="Temporal denoise averaging frames (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     )
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
@@ -235,20 +252,6 @@ def print_terminal_help():
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
     print("================================================\n")
-
-
-def step_temporal_frames(current: int, direction: int) -> int:
-    presets = [1, 3, 5, 10, 15, 25, 38, 50, 63, 75]
-    if direction > 0:
-        for p in presets:
-            if p > current:
-                return p
-        return presets[-1]
-    else:
-        for p in reversed(presets):
-            if p < current:
-                return p
-        return presets[0]
 
 
 def raw_to_celsius(raw_values):
@@ -371,7 +374,7 @@ def main() -> int:
     blur_level = max(0, args.blur)
     alpha = max(0.1, min(3.0, round(args.contrast, 1)))
     threshold = max(0.0, float(args.threshold))
-    temp_frames = max(1, min(MAX_TEMPORAL_FRAMES, int(args.temp_frames)))
+    temp_frames = nearest_temporal_preset(args.temp_frames)
     hud = not args.no_hud
 
     fullscreen = False
@@ -474,7 +477,7 @@ def main() -> int:
                     tempnr_color = (0, 255, 255)
                 else:
                     sec_val = temp_frames / FPS
-                    tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.1f}S)"
+                    tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.2f}S)"
                     tempnr_color = (80, 255, 160)
 
                 rows = [
