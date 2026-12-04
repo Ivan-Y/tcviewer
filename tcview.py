@@ -5,9 +5,9 @@ with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
 auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json),
 screen-aware 2X..5X mouse-resizable scaling, fixed-size left HUD sidebar,
 FFC shutter freeze & stream freeze detection, pause/freeze frame (Space),
-A->P line temperature profile with peak marker, PNG+NPY+CSV+JSON snapshots,
-time-paced video recording, calibration offset (+/-10 C), emissivity & T_refl,
-Celsius/Kelvin switching, gamma + contrast + Gaussian blur (0.0..2.0 step 0.5),
+A->P line temperature profile with min/max markers & status bar readout,
+PNG+NPY+CSV+JSON snapshots, time-paced video recording, calibration offset (+/-10 C),
+emissivity & T_refl, Celsius/Kelvin switching, gamma + contrast + Gaussian blur (0.0..2.0),
 isotherm + alarm, locked scale range shifting, ROI stats, and High/Low gain bridge.
 """
 
@@ -810,7 +810,7 @@ def sample_line_profile(
 ):
     """
     Samples bilinear-interpolated temperatures along the A -> P line segment.
-    Returns (vals_c, (peak_sx, peak_sy, peak_val_c), peak_idx) or None.
+    Returns (vals_c, min_info, min_idx, max_info, max_idx) or None.
     """
     if anchor_sensor_pt is None or hover_heatmap_pos is None:
         return None
@@ -844,9 +844,11 @@ def sample_line_profile(
         + temp_frame[y1, x1] * wx * wy
     ).astype(np.float32)
 
-    peak_idx = int(np.argmax(vals))
-    peak_info = (float(xs[peak_idx]), float(ys[peak_idx]), float(vals[peak_idx]))
-    return vals, peak_info, peak_idx
+    min_idx = int(np.argmin(vals))
+    max_idx = int(np.argmax(vals))
+    min_info = (float(xs[min_idx]), float(ys[min_idx]), float(vals[min_idx]))
+    max_info = (float(xs[max_idx]), float(ys[max_idx]), float(vals[max_idx]))
+    return vals, min_info, min_idx, max_info, max_idx
 
 
 def compute_roi_measurements(temp_frame: np.ndarray, roi_sensor_rect):
@@ -1020,21 +1022,27 @@ def draw_line_profile_overlay(
     use_kelvin: bool,
     hover_hm_pos,
 ):
-    """Draws A->P temperature profile chart and marks peak on the chart and heatmap line."""
+    """Draws A->P temperature profile chart and marks both min and max points on the chart and line."""
     if profile_result is None:
         return
-    profile_vals_c, peak_info, peak_idx = profile_result
+    profile_vals_c, min_info, min_idx, max_info, max_idx = profile_result
     if profile_vals_c is None or profile_vals_c.size < 2:
         return
 
     out_h, out_w = heatmap.shape[:2]
 
-    # Draw peak dot directly along the A->P line on the thermal image
-    peak_sx, peak_sy, _ = peak_info
-    pk_px = int(round((peak_sx + 0.5) * float(out_w) / float(SENSOR_W)))
-    pk_py = int(round((peak_sy + 0.5) * float(out_h) / float(SENSOR_H)))
-    cv2.circle(heatmap, (pk_px, pk_py), 4, (0, 0, 0), 2)
-    cv2.circle(heatmap, (pk_px, pk_py), 3, (0, 140, 255), -1)
+    # Draw min (blue) and max (orange-red) dots directly along the A->P line on the thermal image
+    min_sx, min_sy, _ = min_info
+    mn_px = int(round((min_sx + 0.5) * float(out_w) / float(SENSOR_W)))
+    mn_py = int(round((min_sy + 0.5) * float(out_h) / float(SENSOR_H)))
+    cv2.circle(heatmap, (mn_px, mn_py), 4, (0, 0, 0), 2)
+    cv2.circle(heatmap, (mn_px, mn_py), 3, (255, 160, 40), -1)
+
+    max_sx, max_sy, _ = max_info
+    mx_px = int(round((max_sx + 0.5) * float(out_w) / float(SENSOR_W)))
+    mx_py = int(round((max_sy + 0.5) * float(out_h) / float(SENSOR_H)))
+    cv2.circle(heatmap, (mx_px, mx_py), 4, (0, 0, 0), 2)
+    cv2.circle(heatmap, (mx_px, mx_py), 3, (0, 120, 255), -1)
 
     box_w = min(260, max(180, out_w // 3))
     box_h = min(96, max(68, out_h // 4))
@@ -1084,10 +1092,14 @@ def draw_line_profile_overlay(
     pts = np.stack([np.round(xs), np.round(ys)], axis=1).astype(np.int32).reshape((-1, 1, 2))
     cv2.polylines(heatmap, [pts], False, (0, 235, 255), 1, cv2.LINE_AA)
 
-    # Mark peak point on the graph polyline
-    pk_gx = int(round(xs[peak_idx]))
-    pk_gy = int(round(ys[peak_idx]))
-    cv2.circle(heatmap, (pk_gx, pk_gy), 3, (0, 140, 255), -1)
+    # Mark min (blue) and max (orange-red) points on the graph polyline
+    mn_gx = int(round(xs[min_idx]))
+    mn_gy = int(round(ys[min_idx]))
+    cv2.circle(heatmap, (mn_gx, mn_gy), 3, (255, 160, 40), -1)
+
+    pk_gx = int(round(xs[max_idx]))
+    pk_gy = int(round(ys[max_idx]))
+    cv2.circle(heatmap, (pk_gx, pk_gy), 3, (0, 120, 255), -1)
 
     cv2.putText(heatmap, "A", (gx0, y1 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (0, 220, 255), 1, cv2.LINE_AA)
     cv2.putText(heatmap, "P", (gx1 - 8, y1 - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (120, 255, 120), 1, cv2.LINE_AA)
@@ -1167,6 +1179,8 @@ def render_status_bar(
     iso_temp: float = None,
     iso_band: float = 1.0,
     iso_pct: float = 0.0,
+    profile_enabled: bool = True,
+    profile_stats=None,
     roi_stats=None,
     ffc_active: bool = False,
     paused: bool = False,
@@ -1176,7 +1190,7 @@ def render_status_bar(
     """
     Renders a constant-height dark bottom status strip:
       - Left  : (alert / ALARM / PAUSED / FFC), AVG, MIN, MAX, CTR, CUR, ISO
-      - Right : A, dT, ROI
+      - Right : A, dT, A->P (min/avg/max), ROI (min/avg/max)
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.42
@@ -1194,6 +1208,18 @@ def render_status_bar(
         dlt_str = f"dT:{sign}{delta_temp:.2f}{u}"
     else:
         dlt_str = "dT:N/A"
+
+    if profile_stats is not None:
+        p_min, p_avg, p_max = profile_stats
+        prf_str = (
+            f"A->P:{to_display_temp(p_min, use_kelvin):.1f}/"
+            f"{to_display_temp(p_avg, use_kelvin):.1f}/"
+            f"{to_display_temp(p_max, use_kelvin):.1f}{u}"
+        )
+        prf_col = (0, 235, 255)
+    else:
+        prf_str = "A->P:N/A"
+        prf_col = (170, 170, 170)
 
     if roi_stats is not None:
         r_min, r_avg, r_max = roi_stats
@@ -1234,8 +1260,10 @@ def render_status_bar(
     right_items = [
         (pt_a_str, (0, 220, 255) if point_a_temp is not None else (170, 170, 170)),
         (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
-        (roi_str, roi_col),
     ]
+    if profile_enabled:
+        right_items.append((prf_str, prf_col))
+    right_items.append((roi_str, roi_col))
 
     (_, lh), lbase = cv2.getTextSize("AVG:000.00K", font, f_scale, thickness)
     bar_h = STATUS_BAR_H
@@ -1245,7 +1273,7 @@ def render_status_bar(
     cv2.line(bar, (0, 0), (int(width) - 1, 0), border_col, 2 if alarm_tripped else 1)
 
     pad_x = 10
-    gap = 12 if width < 700 else 14
+    gap = 10 if width < 960 else 14
     y_baseline = int((bar_h + lh - lbase) // 2) + 1
 
     first_w = min(int(width) - 2 * pad_x, cv2.getTextSize(left_items[0][0], font, f_scale, thickness)[0][0])
@@ -2181,6 +2209,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 "center": m.get("center"),
             },
             "anchor_a_sensor": anchor_list,
+            "profile_stats_c": m.get("profile_stats"),
             "roi_sensor_rect": roi_list,
             "roi_stats_c": m.get("roi_stats"),
         }
@@ -2560,15 +2589,9 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         )
 
         roi_stats = compute_roi_measurements(processed_temp_frame, self.roi_sensor_rect)
-        self._last_metrics = {
-            "avg": avg_temp,
-            "min": round(frame_min_c, 2),
-            "max": round(frame_max_c, 2),
-            "center": center_temp,
-            "roi_stats": [round(v, 2) for v in roi_stats] if roi_stats is not None else None,
-        }
 
         profile_res = None
+        profile_stats = None
         if self.profile_enabled:
             profile_res = sample_line_profile(
                 processed_temp_frame,
@@ -2577,6 +2600,18 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 out_w=out_w,
                 out_h=out_h,
             )
+            if profile_res is not None:
+                p_vals = profile_res[0]
+                profile_stats = (float(np.min(p_vals)), float(np.mean(p_vals)), float(np.max(p_vals)))
+
+        self._last_metrics = {
+            "avg": avg_temp,
+            "min": round(frame_min_c, 2),
+            "max": round(frame_max_c, 2),
+            "center": center_temp,
+            "profile_stats": [round(v, 2) for v in profile_stats] if profile_stats is not None else None,
+            "roi_stats": [round(v, 2) for v in roi_stats] if roi_stats is not None else None,
+        }
 
         heatmap, cmap_name = render_thermal_visual(
             processed_temp_frame,
@@ -2755,6 +2790,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             iso_temp=self.iso_temp,
             iso_band=self.iso_band,
             iso_pct=iso_pct,
+            profile_enabled=self.profile_enabled,
+            profile_stats=profile_stats,
             roi_stats=roi_stats,
             ffc_active=ffc_active,
             paused=self.paused,
