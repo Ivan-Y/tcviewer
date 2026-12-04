@@ -2,7 +2,8 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
 Includes adjustable multi-frame temporal denoising (up to 3 seconds at 25 fps),
-stabilized min/max markers, cursor temperature readout, and single-column HUD.
+stabilized min/max markers, cursor temperature readout, single-column HUD,
+and layout-independent US QWERTY hotkey handling.
 """
 
 import argparse
@@ -33,19 +34,51 @@ FPS = 25.0
 MAX_TEMPORAL_FRAMES = 75  # 3.0 seconds at 25 fps
 WINDOW_NAME = "Thermal"
 
+# US QWERTY physical key codes + same-key Cyrillic equivalents for layout independence
+PHYSICAL_KEY_GROUPS = {
+    "BLUR_UP": {ord("a"), ord("A"), ord("ф"), ord("Ф")},
+    "BLUR_DOWN": {ord("z"), ord("Z"), ord("я"), ord("Я")},
+    "THRESH_UP": {ord("s"), ord("S"), ord("ы"), ord("Ы"), ord("і"), ord("І")},
+    "THRESH_DOWN": {ord("x"), ord("X"), ord("ч"), ord("Ч")},
+    "SCALE_UP": {ord("d"), ord("D"), ord("в"), ord("В")},
+    "SCALE_DOWN": {ord("c"), ord("C"), ord("с"), ord("С")},
+    "CONTRAST_UP": {ord("f"), ord("F"), ord("а"), ord("А")},
+    "CONTRAST_DOWN": {ord("v"), ord("V"), ord("м"), ord("М")},
+    "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
+    "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н"), ord("ї"), ord("Ї")},
+    "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
+    "HUD": {ord("h"), ord("H"), ord("р"), ord("Р")},
+    "SNAPSHOT": {ord("p"), ord("P"), ord("з"), ord("З")},
+    "REC_START": {ord("r"), ord("R"), ord("к"), ord("К")},
+    "REC_STOP": {ord("o"), ord("O"), ord("щ"), ord("Щ")},
+    "FULLSCREEN": {ord("w"), ord("W"), ord("ц"), ord("Ц")},
+    "QUIT": {27, 0xFF1B},  # ESC / X11 XK_Escape
+}
+
 KEYBINDINGS_LINES = [
-    "a / z : Blur + / -",
-    "s / x : Threshold + / -",
-    "d / c : Scale + / -",
-    "f / v : Contrast + / -",
-    "t / y : TempNR frames + / - (1=OFF .. 75=3.0s)",
-    "m     : Next colormap",
-    "h     : Toggle HUD",
-    "p     : Snapshot PNG",
-    "r / o : Start / Stop AVI record",
-    "w     : Toggle Fullscreen",
-    "Esc   : Quit",
+    "A - Z : BLUR + / -",
+    "S - X : THRESHOLD + / -",
+    "D - C : SCALE + / -",
+    "F - V : CONTRAST + / -",
+    "T - Y : TEMPNR FRAMES + / -",
+    "M     : NEXT COLORMAP",
+    "H     : TOGGLE HUD",
+    "P     : SNAPSHOT PNG",
+    "R - O : START / STOP RECORD",
+    "W     : TOGGLE FULLSCREEN",
+    "ESC   : QUIT",
 ]
+
+
+def match_action(raw_key: int):
+    if raw_key < 0:
+        return None
+    # Check full keycode first (for X11 keysyms like 0xFF1B) and low 8/16-bit character codes
+    candidates = {raw_key, raw_key & 0xFF, raw_key & 0xFFFF}
+    for action, codes in PHYSICAL_KEY_GROUPS.items():
+        if candidates & codes:
+            return action
+    return None
 
 
 class ExtremumTracker:
@@ -54,7 +87,7 @@ class ExtremumTracker:
     def __init__(self, window_size: int = 8, hysteresis: float = 0.4):
         self.window_size = max(1, int(window_size))
         self.hysteresis = max(0.0, float(hysteresis))
-        self.samples = []  # list of (col, row, temp)
+        self.samples = []
         self.active = False
 
     def update(self, col: int, row: int, temp_val: float, should_show: bool):
@@ -198,16 +231,13 @@ def parse_args() -> argparse.Namespace:
 
 
 def print_terminal_help():
-    print("\n=== Topdon TC001 Viewer — Hotkeys ===")
+    print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
-    print("=====================================\n")
+    print("================================================\n")
 
 
 def step_temporal_frames(current: int, direction: int) -> int:
-    """
-    Steps temporal frame window smoothly from 1 (OFF) up to 75 frames (3.0s at 25 fps).
-    """
     presets = [1, 3, 5, 10, 15, 25, 38, 50, 63, 75]
     if direction > 0:
         for p in presets:
@@ -288,7 +318,8 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
     Draws parameters strictly in one column with larger readable font,
-    parameter text on the left, and hotkey hints aligned to the right edge.
+    parameter text on the left, and uppercase 'X - Y' hotkey hints
+    aligned to the right edge of the panel.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     font_scale = 0.48 if out_w >= 640 else 0.38
@@ -296,7 +327,7 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     line_h = 19 if out_w >= 640 else 15
     pad_x = 10 if out_w >= 640 else 6
     pad_y = 8 if out_w >= 640 else 5
-    gap_w = 22 if out_w >= 640 else 12
+    gap_w = 24 if out_w >= 640 else 14
 
     max_left_w = 0
     max_right_w = 0
@@ -348,7 +379,7 @@ def main() -> int:
     video_writer = None
     record_start = 0.0
     elapsed_str = "00:00:00"
-    last_snap_str = "None"
+    last_snap_str = "NONE"
     hover_pos = None
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
@@ -436,29 +467,29 @@ def main() -> int:
                 if 0 <= hx < out_w and 0 <= hy < out_h:
                     draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
-            # Single-column HUD with right-aligned hotkeys
+            # Single-column HUD with right-aligned 'X - Y' hotkeys in uppercase
             if hud:
                 if temp_frames <= 1:
-                    tempnr_label = "TempNR: OFF (1f)"
+                    tempnr_label = "TEMPNR: OFF (1F)"
                     tempnr_color = (0, 255, 255)
                 else:
                     sec_val = temp_frames / FPS
-                    tempnr_label = f"TempNR: {temp_frames}f ({sec_val:.1f}s)"
+                    tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.1f}S)"
                     tempnr_color = (80, 255, 160)
 
                 rows = [
-                    (f"Avg Temp: {avg_temp:.2f} C", "", (0, 255, 255)),
-                    (f"Threshold: {threshold:.1f} C", "s/x", (0, 255, 255)),
-                    (f"Colormap: {cmap_name}", "m", (0, 255, 255)),
-                    (f"Blur: {blur_level}", "a/z", (0, 255, 255)),
-                    (f"Scale: {scale}x", "d/c", (0, 255, 255)),
-                    (f"Contrast: {alpha:.1f}", "f/v", (0, 255, 255)),
-                    (tempnr_label, "t/y", tempnr_color),
-                    (f"Snapshot: {last_snap_str}", "p", (0, 255, 255)),
-                    (f"Recording: {elapsed_str}", "r/o", (40, 40, 255) if recording else (200, 200, 200)),
-                    (f"Fullscreen: {'ON' if fullscreen else 'OFF'}", "w", (0, 255, 255)),
-                    ("HUD: ON", "h", (0, 255, 255)),
-                    ("Quit", "Esc", (0, 255, 255)),
+                    (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
+                    (f"THRESHOLD: {threshold:.1f} C", "S - X", (0, 255, 255)),
+                    (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
+                    (f"BLUR: {blur_level}", "A - Z", (0, 255, 255)),
+                    (f"SCALE: {scale}X", "D - C", (0, 255, 255)),
+                    (f"CONTRAST: {alpha:.1f}", "F - V", (0, 255, 255)),
+                    (tempnr_label, "T - Y", tempnr_color),
+                    (f"SNAPSHOT: {last_snap_str}", "P", (0, 255, 255)),
+                    (f"RECORDING: {elapsed_str}", "R - O", (40, 40, 255) if recording else (200, 200, 200)),
+                    (f"FULLSCREEN: {'ON' if fullscreen else 'OFF'}", "W", (0, 255, 255)),
+                    ("HUD: ON", "H", (0, 255, 255)),
+                    ("QUIT", "ESC", (0, 255, 255)),
                 ]
                 draw_single_column_hud(heatmap, rows, out_w, out_h)
 
@@ -469,58 +500,60 @@ def main() -> int:
                 elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
                 video_writer.write(heatmap)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == 27:  # ESC
+            raw_key = cv2.waitKeyEx(1)
+            action = match_action(raw_key)
+
+            if action == "QUIT":
                 break
-            elif key == ord("a"):
+            elif action == "BLUR_UP":
                 blur_level = min(10, blur_level + 1)
-            elif key == ord("z"):
+            elif action == "BLUR_DOWN":
                 blur_level = max(0, blur_level - 1)
-            elif key == ord("s"):
+            elif action == "THRESH_UP":
                 threshold = round(threshold + 0.5, 1)
                 max_tracker.reset()
                 min_tracker.reset()
-            elif key == ord("x"):
+            elif action == "THRESH_DOWN":
                 threshold = max(0.0, round(threshold - 0.5, 1))
                 max_tracker.reset()
                 min_tracker.reset()
-            elif key == ord("d"):
+            elif action == "SCALE_UP":
                 scale = min(5, scale + 1)
                 if not fullscreen and not is_pi:
                     cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
-            elif key == ord("c"):
+            elif action == "SCALE_DOWN":
                 scale = max(1, scale - 1)
                 if not fullscreen and not is_pi:
                     cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
-            elif key == ord("f"):
+            elif action == "CONTRAST_UP":
                 alpha = min(3.0, round(alpha + 0.1, 1))
-            elif key == ord("v"):
+            elif action == "CONTRAST_DOWN":
                 alpha = max(0.1, round(alpha - 0.1, 1))
-            elif key == ord("t"):
+            elif action == "TEMPNR_UP":
                 temp_frames = step_temporal_frames(temp_frames, +1)
                 temp_filter.set_frames(temp_frames)
                 img_filter.set_frames(temp_frames)
-            elif key == ord("y"):
+            elif action == "TEMPNR_DOWN":
                 temp_frames = step_temporal_frames(temp_frames, -1)
                 temp_filter.set_frames(temp_frames)
                 img_filter.set_frames(temp_frames)
-            elif key == ord("h"):
+            elif action == "HUD":
                 hud = not hud
-            elif key == ord("m"):
+            elif action == "COLORMAP":
                 colormap_idx = (colormap_idx + 1) % len(COLORMAPS)
-            elif key == ord("p"):
+            elif action == "SNAPSHOT":
                 last_snap_str = save_snapshot(args.outdir, heatmap)
-            elif key == ord("r") and not recording:
+            elif action == "REC_START" and not recording:
                 video_writer = create_video_writer(args.outdir, out_w, out_h)
                 recording = True
                 record_start = time.time()
-            elif key == ord("o") and recording:
+            elif action == "REC_STOP" and recording:
                 recording = False
                 elapsed_str = "00:00:00"
                 if video_writer is not None:
                     video_writer.release()
                     video_writer = None
-            elif key == ord("w"):
+            elif action == "FULLSCREEN":
                 fullscreen = not fullscreen
                 prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL
                 cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
