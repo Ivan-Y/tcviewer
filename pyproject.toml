@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tc001-viewer"
+version = "0.2.0"
+description = "Refactored PySide6 thermal camera viewer and radiometric DSP pipeline for Topdon TC001"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "PySide6>=6.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+]
+gain = [
+    "pyusb>=1.2",
+]
+
+[project.scripts]
+tcview = "tc001.app:main"
+
+[tool.setuptools.packages.find]
+include = ["tc001*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
