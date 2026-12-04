@@ -187,47 +187,6 @@ class TemporalTempFilter:
         self.state = None
 
 
-class TemporalImageFilter:
-    """Motion-aware temporal filter on BGR frames parameterized by frame window N."""
-
-    def __init__(self, num_frames: int = 2, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
-        self.num_frames = nearest_temporal_preset(num_frames)
-        self.alpha_fast = float(alpha_fast)
-        self.delta_thresh = float(delta_thresh)
-        self.state = None
-
-    def set_frames(self, num_frames: int):
-        new_val = nearest_temporal_preset(num_frames)
-        if new_val != self.num_frames:
-            self.num_frames = new_val
-            if self.num_frames == 1:
-                self.state = None
-
-    @property
-    def alpha_static(self) -> float:
-        if self.num_frames <= 1:
-            return 1.0
-        return 2.0 / (self.num_frames + 1.0)
-
-    def update(self, bgr_frame: np.ndarray) -> np.ndarray:
-        if self.num_frames <= 1:
-            self.state = None
-            return bgr_frame
-
-        cur = bgr_frame.astype(np.float32, copy=False)
-        if self.state is None or self.state.shape != cur.shape:
-            self.state = cur.copy()
-            return bgr_frame
-
-        diff = np.max(np.abs(cur - self.state), axis=2, keepdims=True)
-        weights = np.where(diff > self.delta_thresh, self.alpha_fast, self.alpha_static).astype(np.float32)
-        self.state = (1.0 - weights) * self.state + weights * cur
-        return np.clip(self.state, 0, 255).astype(np.uint8)
-
-    def reset(self):
-        self.state = None
-
-
 def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) -> np.ndarray:
     """
     Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius).
@@ -235,13 +194,6 @@ def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) ->
     """
     src = temp_frame.astype(np.float32, copy=False)
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
-
-
-def apply_bilateral_3x3_bgr(bgr_frame: np.ndarray, sigma_color: float = 25.0) -> np.ndarray:
-    """
-    Edge-preserving 3x3 bilateral filter on sensor BGR frame (d=3, sigmaSpace=1.0).
-    """
-    return cv2.bilateralFilter(bgr_frame, d=3, sigmaColor=float(sigma_color), sigmaSpace=1.0)
 
 
 def is_raspberrypi() -> bool:
@@ -338,6 +290,20 @@ def compute_colorbar_bounds(max_state, min_state, frame_max_c: float, frame_min_
     return t_min_int, t_max_int
 
 
+def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
+    """
+    Maps temperature matrix linearly onto [0..255] using exact colorbar bounds [t_min_int, t_max_int]
+    so every temperature has an identical color on the heatmap and on the colorbar.
+    """
+    span = float(max(1, t_max_int - t_min_int))
+    norm = (temp_frame.astype(np.float32) - float(t_min_int)) / span
+    norm = np.clip(norm, 0.0, 1.0)
+    if abs(contrast - 1.0) > 1e-6:
+        mid = 0.5
+        norm = np.clip((norm - mid) * float(contrast) + mid, 0.0, 1.0)
+    return np.round(norm * 255.0).astype(np.uint8)
+
+
 def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
     os.makedirs(outdir, exist_ok=True)
     stamp = time.strftime("%Y%m%d--%H%M%S")
@@ -354,9 +320,9 @@ def save_snapshot(outdir: str, image: np.ndarray) -> str:
     return time.strftime("%H:%M:%S")
 
 
-def apply_palette(bgr_scaled: np.ndarray, colormap_idx: int):
+def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
     name, cmap_code, invert_rgb = COLORMAPS[colormap_idx % len(COLORMAPS)]
-    colored = cv2.applyColorMap(bgr_scaled, cmap_code)
+    colored = cv2.applyColorMap(gray_u8, cmap_code)
     if invert_rgb:
         colored = cv2.cvtColor(colored, cv2.COLOR_BGR2RGB)
     return colored, name
@@ -375,17 +341,16 @@ def render_colorbar_panel(
     t_max_int: int,
     anchor_temp=None,
     probe_temp=None,
-    probe_bgr=None,
 ) -> np.ndarray:
     """
     Renders a vertical temperature scale (Colorbar) with integer degree labels
     every 1 C to the left of the bar, bounds from ceil(max+0.5) / floor(min-0.5),
-    and tick markers for fixed point A and cursor probe P.
+    and tick markers placed strictly at temp_to_y(temp).
     """
     left_label_w = 42
     bar_x0 = left_label_w + 8
     bar_w = 18
-    right_marker_w = 28
+    right_marker_w = 24
     panel_w = bar_x0 + bar_w + right_marker_w
 
     top_pad = 16
@@ -397,8 +362,8 @@ def render_colorbar_panel(
     cv2.rectangle(panel, (0, 0), (panel_w - 1, height - 1), (65, 65, 65), 1)
 
     grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
-    grad_bgr = np.repeat(grad, bar_w, axis=1)
-    bar_colored, _ = apply_palette(grad_bgr, colormap_idx)
+    grad_gray = np.repeat(grad, bar_w, axis=1)
+    bar_colored, _ = apply_palette(grad_gray, colormap_idx)
 
     y0 = top_pad
     y1 = y0 + bar_h
@@ -414,7 +379,6 @@ def render_colorbar_panel(
         ratio = max(0.0, min(1.0, ratio))
         return int(round(y1 - ratio * bar_h))
 
-    # Draw 1-degree ticks and labels on the left side of the colorbar
     min_px_gap = 11
     last_drawn_y = None
     for deg in range(t_max_int, t_min_int - 1, -1):
@@ -434,14 +398,7 @@ def render_colorbar_panel(
         cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
-        if probe_bgr is not None:
-            bar_col = bar_colored[:, bar_w // 2, :].astype(np.float32)
-            target = np.asarray(probe_bgr, dtype=np.float32)
-            best_idx = int(np.argmin(np.linalg.norm(bar_col - target, axis=1)))
-            py = y0 + best_idx
-        else:
-            py = temp_to_y(probe_temp)
-
+        py = temp_to_y(probe_temp)
         cv2.line(panel, (bar_x0 - 2, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
         cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
 
@@ -523,7 +480,6 @@ def main() -> int:
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     temp_filter = TemporalTempFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=2.5)
-    img_filter = TemporalImageFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=18.0)
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos, anchor_sensor_pt
@@ -560,7 +516,7 @@ def main() -> int:
 
             mouse_state["scale"] = scale
 
-            imdata, thdata = np.array_split(frame, 2)
+            _, thdata = np.array_split(frame, 2)
             raw_temp_frame = parse_raw_temp_frame(thdata)
             active_temp_frame = temp_filter.update(raw_temp_frame)
             if bilateral_enabled:
@@ -578,34 +534,13 @@ def main() -> int:
             out_h = SENSOR_H * scale
             label_font = 0.55 if out_w >= 640 else 0.45
 
-            bgr = cv2.cvtColor(imdata, cv2.COLOR_YUV2BGR_YUYV)
-            bgr = img_filter.update(bgr)
-            if bilateral_enabled:
-                bgr = apply_bilateral_3x3_bgr(bgr, sigma_color=25.0)
-            if abs(alpha - 1.0) > 1e-6:
-                bgr = cv2.convertScaleAbs(bgr, alpha=alpha)
-
-            bgr_scaled = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+            norm_u8 = temp_to_norm_u8(active_temp_frame, scale_min_int, scale_max_int, contrast=alpha)
+            gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
             if blur_level > 0:
                 ksize = blur_level * 2 + 1
-                bgr_scaled = cv2.blur(bgr_scaled, (ksize, ksize))
+                gray_scaled = cv2.blur(gray_scaled, (ksize, ksize))
 
-            heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
-
-            probe_temp = None
-            probe_bgr = None
-            if hover_pos is not None:
-                hx, hy = hover_pos
-                if 0 <= hx < out_w and 0 <= hy < out_h:
-                    sx = max(0, min(SENSOR_W - 1, hx // scale))
-                    sy = max(0, min(SENSOR_H - 1, hy // scale))
-                    probe_temp = float(active_temp_frame[sy, sx])
-                    x0 = max(0, hx - 1)
-                    x1 = min(out_w, hx + 2)
-                    y0 = max(0, hy - 1)
-                    y1 = min(out_h, hy + 2)
-                    patch = heatmap[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
-                    probe_bgr = tuple(int(round(v)) for v in np.mean(patch, axis=0))
+            heatmap, cmap_name = apply_palette(gray_scaled, colormap_idx)
 
             # Center crosshair and temperature
             cx, cy = out_w // 2, out_h // 2
@@ -642,20 +577,25 @@ def main() -> int:
                 draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.9, (0, 220, 255), 1)
 
             # Cursor probe readout and Delta-T (cursor minus anchor A)
+            probe_temp = None
             delta_str = "N/A"
-            if hover_pos is not None and probe_temp is not None:
+            if hover_pos is not None:
                 hx, hy = hover_pos
-                probe_label = f"P: {probe_temp:.2f} C"
-                if anchor_temp is not None:
-                    dt = probe_temp - anchor_temp
-                    sign = "+" if dt >= 0 else ""
-                    delta_str = f"{sign}{dt:.2f} C"
-                    probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
-                    if anchor_sensor_pt is not None:
-                        ax = anchor_sensor_pt[0] * scale + scale // 2
-                        ay = anchor_sensor_pt[1] * scale + scale // 2
-                        cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
-                draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
+                if 0 <= hx < out_w and 0 <= hy < out_h:
+                    sx = max(0, min(SENSOR_W - 1, hx // scale))
+                    sy = max(0, min(SENSOR_H - 1, hy // scale))
+                    probe_temp = float(active_temp_frame[sy, sx])
+                    probe_label = f"P: {probe_temp:.2f} C"
+                    if anchor_temp is not None:
+                        dt = probe_temp - anchor_temp
+                        sign = "+" if dt >= 0 else ""
+                        delta_str = f"{sign}{dt:.2f} C"
+                        probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
+                        if anchor_sensor_pt is not None:
+                            ax = anchor_sensor_pt[0] * scale + scale // 2
+                            ay = anchor_sensor_pt[1] * scale + scale // 2
+                            cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
+                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
             if hud:
                 if temp_frames <= 1:
@@ -703,7 +643,6 @@ def main() -> int:
                     t_max_int=scale_max_int,
                     anchor_temp=anchor_temp,
                     probe_temp=probe_temp,
-                    probe_bgr=probe_bgr,
                 )
                 display_img = np.hstack([heatmap, bar_panel])
             else:
@@ -748,11 +687,9 @@ def main() -> int:
             elif action == "TEMPNR_UP":
                 temp_frames = step_temporal_frames(temp_frames, +1)
                 temp_filter.set_frames(temp_frames)
-                img_filter.set_frames(temp_frames)
             elif action == "TEMPNR_DOWN":
                 temp_frames = step_temporal_frames(temp_frames, -1)
                 temp_filter.set_frames(temp_frames)
-                img_filter.set_frames(temp_frames)
             elif action == "BILATERAL":
                 bilateral_enabled = not bilateral_enabled
                 max_tracker.reset()
