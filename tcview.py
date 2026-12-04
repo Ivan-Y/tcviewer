@@ -5,7 +5,8 @@ Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
 toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
 stabilized min/max markers, cursor temperature readout, delta-T measurement between
 a pinned point (left click) and cursor, side colorbar legend with 1 C degree ticks on the left,
-single-column HUD, and layout-independent US QWERTY hotkey handling.
+hysteresis + 25-frame debounced scale bounds, single-column HUD,
+and layout-independent US QWERTY hotkey handling.
 """
 
 import argparse
@@ -146,6 +147,77 @@ class ExtremumTracker:
         self.samples.clear()
 
 
+class ScaleBoundsController:
+    """
+    Updates integer colorbar bounds only when marker-derived bounds shift by
+    at least `min_delta` (0.5 C) and hold steady for at least `confirm_frames` (25).
+    """
+
+    def __init__(self, min_delta: float = 0.5, confirm_frames: int = 25):
+        self.min_delta = float(min_delta)
+        self.confirm_frames = max(1, int(confirm_frames))
+
+        self.t_min_int = None
+        self.t_max_int = None
+
+        self._cand_max = None
+        self._cand_max_count = 0
+
+        self._cand_min = None
+        self._cand_min_count = 0
+
+    def update(self, max_state, min_state, frame_max_c: float, frame_min_c: float):
+        max_ref = float(max_state[2]) if max_state is not None else float(frame_max_c)
+        min_ref = float(min_state[2]) if min_state is not None else float(frame_min_c)
+
+        target_max = int(math.ceil(max_ref + 0.5))
+        target_min = int(math.floor(min_ref - 0.5))
+        if target_max <= target_min:
+            target_max = target_min + 1
+
+        if self.t_max_int is None or self.t_min_int is None:
+            self.t_min_int = target_min
+            self.t_max_int = target_max
+            return self.t_min_int, self.t_max_int
+
+        # Upper bound update check (>= 0.5 C change held for >= 25 consecutive frames)
+        if abs(float(target_max) - float(self.t_max_int)) >= self.min_delta:
+            if self._cand_max == target_max:
+                self._cand_max_count += 1
+            else:
+                self._cand_max = target_max
+                self._cand_max_count = 1
+
+            if self._cand_max_count >= self.confirm_frames:
+                self.t_max_int = target_max
+                self._cand_max = None
+                self._cand_max_count = 0
+        else:
+            self._cand_max = None
+            self._cand_max_count = 0
+
+        # Lower bound update check (>= 0.5 C change held for >= 25 consecutive frames)
+        if abs(float(target_min) - float(self.t_min_int)) >= self.min_delta:
+            if self._cand_min == target_min:
+                self._cand_min_count += 1
+            else:
+                self._cand_min = target_min
+                self._cand_min_count = 1
+
+            if self._cand_min_count >= self.confirm_frames:
+                self.t_min_int = target_min
+                self._cand_min = None
+                self._cand_min_count = 0
+        else:
+            self._cand_min = None
+            self._cand_min_count = 0
+
+        if self.t_max_int <= self.t_min_int:
+            self.t_max_int = self.t_min_int + 1
+
+        return self.t_min_int, self.t_max_int
+
+
 class TemporalTempFilter:
     """Motion-aware temporal filter parameterized by equivalent frame window N."""
 
@@ -273,21 +345,6 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     min_state = min_tracker.update(min_col, min_row, min_raw_c, show_min)
 
     return center_temp, avg_temp, max_state, min_state, max_raw_c, min_raw_c
-
-
-def compute_colorbar_bounds(max_state, min_state, frame_max_c: float, frame_min_c: float):
-    """
-    Scale max = ceil(max_marker_temp + 0.5) rounded up to integer degrees.
-    Scale min = floor(min_marker_temp - 0.5) rounded down to integer degrees.
-    """
-    max_ref = float(max_state[2]) if max_state is not None else float(frame_max_c)
-    min_ref = float(min_state[2]) if min_state is not None else float(frame_min_c)
-
-    t_max_int = int(math.ceil(max_ref + 0.5))
-    t_min_int = int(math.floor(min_ref - 0.5))
-    if t_max_int <= t_min_int:
-        t_max_int = t_min_int + 1
-    return t_min_int, t_max_int
 
 
 def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
@@ -479,6 +536,7 @@ def main() -> int:
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+    scale_bounds = ScaleBoundsController(min_delta=0.5, confirm_frames=25)
     temp_filter = TemporalTempFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=2.5)
 
     def on_mouse(event, x, y, flags, param):
@@ -526,7 +584,7 @@ def main() -> int:
                 active_temp_frame, max_tracker, min_tracker, threshold
             )
 
-            scale_min_int, scale_max_int = compute_colorbar_bounds(
+            scale_min_int, scale_max_int = scale_bounds.update(
                 max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
             )
 
