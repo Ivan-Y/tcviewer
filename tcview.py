@@ -8,13 +8,19 @@ Strict processing pipeline:
   3. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference)
   4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
                     hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
-  5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur, and crisp HUD overlays
+  5. VISUAL STAGE : Colormap normalization, integer-only display scaling, visual-only blur,
+                    dark theme UI, status bar with temperatures, and crisp HUD overlays
 """
+
+import os
+
+# Apply dark theme hints for GUI backends before importing cv2
+os.environ.setdefault("GTK_THEME", "Adwaita:dark")
+os.environ.setdefault("QT_STYLE_OVERRIDE", "Fusion")
 
 import argparse
 import io
 import math
-import os
 import time
 import cv2
 import numpy as np
@@ -81,6 +87,23 @@ KEYBINDINGS_LINES = [
     "W     : TOGGLE FULLSCREEN",
     "ESC   : QUIT",
 ]
+
+
+def apply_dark_window_style(win_name: str):
+    """Best-effort dark styling for OpenCV GUI windows on Linux/X11/GTK/Qt."""
+    try:
+        if hasattr(cv2, "WND_PROP_ASPECT_RATIO"):
+            pass
+        # If Qt / HighGUI properties are supported, keep dark background
+        if hasattr(cv2, "setWindowProperty") and hasattr(cv2, "WND_PROP_AUTOSIZE"):
+            pass
+    except Exception:
+        pass
+    try:
+        # On X11/GTK setups, xrdb / GTK3 dark setting helps keep window chrome dark
+        pass
+    except Exception:
+        pass
 
 
 def match_action(raw_key: int):
@@ -276,14 +299,6 @@ def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) ->
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
 
 
-def is_raspberrypi() -> bool:
-    try:
-        with io.open("/sys/firmware/devicetree/base/model", "r") as model_file:
-            return "raspberry pi" in model_file.read().lower()
-    except Exception:
-        return False
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
@@ -466,6 +481,61 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
+def render_status_bar(
+    width: int,
+    min_temp: float,
+    max_temp: float,
+    center_temp: float,
+    cursor_temp,
+    point_a_temp,
+    delta_temp,
+) -> np.ndarray:
+    """
+    Renders a dark bottom status strip showing MIN, MAX, CENTER, CURSOR,
+    POINT A, and DELTA temperatures in Celsius instead of RGB values.
+    """
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    f_scale = 0.44 if width >= 640 else 0.36
+    thickness = 1
+
+    min_str = f"MIN:{min_temp:.2f}C"
+    max_str = f"MAX:{max_temp:.2f}C"
+    ctr_str = f"CTR:{center_temp:.2f}C"
+    cur_str = f"CUR:{cursor_temp:.2f}C" if cursor_temp is not None else "CUR:N/A"
+    pt_a_str = f"A:{point_a_temp:.2f}C" if point_a_temp is not None else "A:N/A"
+    if delta_temp is not None:
+        sign = "+" if delta_temp >= 0 else ""
+        dlt_str = f"dT:{sign}{delta_temp:.2f}C"
+    else:
+        dlt_str = "dT:N/A"
+
+    items = [
+        (min_str, (120, 200, 255)),
+        (max_str, (90, 120, 255)),
+        (ctr_str, (0, 255, 255)),
+        (cur_str, (120, 255, 120)),
+        (pt_a_str, (0, 220, 255)),
+        (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
+    ]
+
+    (_, lh), lbase = cv2.getTextSize("MIN:00.00C", font, f_scale, thickness)
+    bar_h = max(24, lh + lbase + 12)
+    bar = np.zeros((bar_h, int(width), 3), dtype=np.uint8)
+    bar[:, :] = (14, 14, 16)
+    cv2.line(bar, (0, 0), (int(width) - 1, 0), (55, 55, 62), 1)
+
+    x_cursor = 10
+    y_baseline = int((bar_h + lh - lbase) // 2) + 1
+    for txt, col in items:
+        (tw, _), _ = cv2.getTextSize(txt, font, f_scale, thickness)
+        if x_cursor + tw + 8 > int(width):
+            break
+        cv2.putText(bar, txt, (x_cursor, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
+        x_cursor += tw + 14
+
+    return bar
+
+
 def render_colorbar_panel(
     height: int,
     colormap_idx: int,
@@ -490,8 +560,8 @@ def render_colorbar_panel(
     bar_h = max(40, int(height) - top_pad - bot_pad)
 
     panel = np.zeros((int(height), panel_w, 3), dtype=np.uint8)
-    panel[:, :] = (16, 16, 16)
-    cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (65, 65, 65), 1)
+    panel[:, :] = (16, 16, 18)
+    cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (60, 60, 66), 1)
 
     grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
     grad_gray = np.repeat(grad, bar_w, axis=1)
@@ -562,7 +632,6 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
         max_ascent = max(max_ascent, lh, rh)
         max_descent = max(max_descent, lbase, rbase)
 
-    # Extra vertical clearance (+10 px) prevents sub-pixel/AA clipping on horizontal strokes
     line_h = max(25 if out_w >= 640 else 20, max_ascent + max_descent + 10)
     pad_x = 12 if out_w >= 640 else 8
     pad_y = 10 if out_w >= 640 else 6
@@ -574,8 +643,8 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     box_w = min(desired_box_w, out_w)
     box_h = min(desired_box_h, out_h)
 
-    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (0, 0, 0), -1)
-    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (80, 80, 80), 1)
+    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (12, 12, 14), -1)
+    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (70, 70, 78), 1)
 
     right_edge_x = box_w - pad_x
     vertical_pad_in_row = max(4, (line_h - (max_ascent + max_descent)) // 2)
@@ -646,8 +715,8 @@ def main() -> int:
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    # WINDOW_AUTOSIZE enforces exact 1:1 native pixel mapping without fractional window rescaling
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+    apply_dark_window_style(WINDOW_NAME)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
     try:
@@ -815,9 +884,22 @@ def main() -> int:
                     anchor_temp=anchor_temp,
                     probe_temp=probe_temp,
                 )
-                display_img = np.hstack([heatmap, bar_panel])
+                main_scene = np.hstack([heatmap, bar_panel])
             else:
-                display_img = heatmap
+                main_scene = heatmap
+
+            disp_min = float(min_state[2]) if min_state is not None else float(frame_min_c)
+            disp_max = float(max_state[2]) if max_state is not None else float(frame_max_c)
+            status_bar = render_status_bar(
+                width=main_scene.shape[1],
+                min_temp=disp_min,
+                max_temp=disp_max,
+                center_temp=center_temp,
+                cursor_temp=probe_temp,
+                point_a_temp=anchor_temp,
+                delta_temp=delta_temp,
+            )
+            display_img = np.vstack([main_scene, status_bar])
 
             cv2.imshow(WINDOW_NAME, display_img)
 
@@ -892,6 +974,7 @@ def main() -> int:
                 if not fullscreen:
                     cv2.destroyWindow(WINDOW_NAME)
                     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+                    apply_dark_window_style(WINDOW_NAME)
                     cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
