@@ -57,6 +57,22 @@ PROFILE_PATH = os.path.expanduser("~/.config/tc001_viewer.json")
 WINDOW_NAME = "TC001 Viewer"
 HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
 
+
+def get_default_outdir() -> str:
+    home = os.path.abspath(os.path.expanduser("~"))
+    try:
+        pics = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.PicturesLocation)
+        if pics:
+            pics_abs = os.path.abspath(os.path.expanduser(pics))
+            if pics_abs != home:
+                return os.path.join(pics_abs, "Thermal")
+    except Exception:
+        pass
+    return os.path.join(home, "Pictures", "Thermal")
+
+
+DEFAULT_OUTDIR = get_default_outdir()
+
 DEFAULT_PROFILE = {
     "scale": 4.0,
     "colormap": 0,
@@ -812,7 +828,12 @@ def parse_args() -> argparse.Namespace:
         default=PROFILE_PATH,
         help=f"Path to JSON config/profile file (default: {PROFILE_PATH})",
     )
-    parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings (default: current directory)")
+    parser.add_argument(
+        "--outdir",
+        type=str,
+        default=DEFAULT_OUTDIR,
+        help=f"Directory for snapshots and recordings (default: {DEFAULT_OUTDIR})",
+    )
     return parser.parse_args()
 
 
@@ -3516,7 +3537,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
 def main() -> int:
     args = parse_args()
-    save_dir = resolve_filesystem_path(args.outdir, ".")
+    save_dir = resolve_filesystem_path(args.outdir, DEFAULT_OUTDIR)
     profile_path = resolve_filesystem_path(args.profile_path, PROFILE_PATH)
     cfg = merge_profile_and_args(args, profile_path)
     print_terminal_help(save_dir, profile_path, args.no_profile)
