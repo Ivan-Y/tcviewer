@@ -5,7 +5,7 @@ Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
 toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
 stabilized min/max markers, cursor temperature readout, delta-T measurement between
 a pinned point (left click) and cursor, side colorbar legend with 1 C degree ticks on the left,
-hysteresis + 25-frame debounced scale bounds, single-column HUD,
+hysteresis + 25-frame debounced scale bounds, crisp single-column HUD,
 and layout-independent US QWERTY hotkey handling.
 """
 
@@ -180,7 +180,6 @@ class ScaleBoundsController:
             self.t_max_int = target_max
             return self.t_min_int, self.t_max_int
 
-        # Upper bound update check (>= 0.5 C change held for >= 25 consecutive frames)
         if abs(float(target_max) - float(self.t_max_int)) >= self.min_delta:
             if self._cand_max == target_max:
                 self._cand_max_count += 1
@@ -196,7 +195,6 @@ class ScaleBoundsController:
             self._cand_max = None
             self._cand_max_count = 0
 
-        # Lower bound update check (>= 0.5 C change held for >= 25 consecutive frames)
         if abs(float(target_min) - float(self.t_min_int)) >= self.min_delta:
             if self._cand_min == target_min:
                 self._cand_min_count += 1
@@ -386,7 +384,7 @@ def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
 
 
 def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_color, thickness: int = 1):
-    x, y = int(pos[0]), int(pos[1])
+    x, y = int(round(pos[0])), int(round(pos[1]))
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, (0, 0, 0), thickness + 2, cv2.LINE_AA)
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
@@ -429,14 +427,14 @@ def render_colorbar_panel(
 
     span = max(1, t_max_int - t_min_int)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    f_scale = 0.36
+    f_scale = 0.40
 
     def temp_to_y(val: float) -> int:
         ratio = (float(val) - float(t_min_int)) / float(span)
         ratio = max(0.0, min(1.0, ratio))
         return int(round(y1 - ratio * bar_h))
 
-    min_px_gap = 11
+    min_px_gap = 12
     last_drawn_y = None
     for deg in range(t_max_int, t_min_int - 1, -1):
         ty = temp_to_y(float(deg))
@@ -445,46 +443,49 @@ def render_colorbar_panel(
             lbl = f"{deg}"
             (tw, th), _ = cv2.getTextSize(lbl, font, f_scale, 1)
             tx = max(3, bar_x0 - 7 - tw)
-            ty_text = max(th + 2, min(height - 3, ty + th // 2))
+            ty_text = max(th + 3, min(height - 3, ty + th // 2))
             cv2.putText(panel, lbl, (tx, ty_text), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
             last_drawn_y = ty
 
     if anchor_temp is not None:
         ay = temp_to_y(anchor_temp)
         cv2.line(panel, (bar_x0 - 2, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
-        cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
+        cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.40, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
         py = temp_to_y(probe_temp)
         cv2.line(panel, (bar_x0 - 2, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
-        cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
+        cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.40, (120, 255, 120), 1, cv2.LINE_AA)
 
     return panel
 
 
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
-    Draws parameters strictly in one column with larger readable font,
+    Draws parameters strictly in one column with unclipped glyph height,
     parameter text on the left, and uppercase 'X - Y' hotkey hints
     aligned to the right edge of the panel.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
-    font_scale = 0.48 if out_w >= 640 else 0.38
+    font_scale = 0.52 if out_w >= 640 else 0.42
     thickness = 1
-    line_h = 19 if out_w >= 640 else 15
-    pad_x = 10 if out_w >= 640 else 6
-    pad_y = 8 if out_w >= 640 else 5
-    gap_w = 24 if out_w >= 640 else 14
 
     max_left_w = 0
     max_right_w = 0
+    max_glyph_h = 0
     for left_txt, right_txt, _ in rows:
-        (lw, _), _ = cv2.getTextSize(left_txt, font, font_scale, thickness)
-        (rw, _), _ = cv2.getTextSize(right_txt, font, font_scale, thickness)
+        (lw, lh), base = cv2.getTextSize(left_txt, font, font_scale, thickness)
+        (rw, rh), rbase = cv2.getTextSize(right_txt, font, font_scale, thickness)
         if lw > max_left_w:
             max_left_w = lw
         if rw > max_right_w:
             max_right_w = rw
+        max_glyph_h = max(max_glyph_h, lh + base, rh + rbase)
+
+    line_h = max(22 if out_w >= 640 else 18, max_glyph_h + 6)
+    pad_x = 12 if out_w >= 640 else 8
+    pad_y = 10 if out_w >= 640 else 6
+    gap_w = 24 if out_w >= 640 else 14
 
     desired_box_w = pad_x * 2 + max_left_w + gap_w + max_right_w
     desired_box_h = pad_y * 2 + len(rows) * line_h
@@ -497,8 +498,10 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
 
     right_edge_x = box_w - pad_x
     for idx, (left_txt, right_txt, color) in enumerate(rows):
-        y_pos = pad_y + (idx + 1) * line_h - 4
-        if y_pos >= box_h - 2:
+        (_, lh), base = cv2.getTextSize(left_txt, font, font_scale, thickness)
+        row_top = pad_y + idx * line_h
+        y_pos = row_top + lh + max(1, (line_h - (lh + base)) // 2)
+        if y_pos + base >= box_h - 1:
             break
         cv2.putText(heatmap, left_txt, (pad_x, y_pos), font, font_scale, color, thickness, cv2.LINE_AA)
         if right_txt:
@@ -561,8 +564,7 @@ def main() -> int:
 
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
 
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_GUI_NORMAL)
-    cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
     try:
@@ -590,7 +592,7 @@ def main() -> int:
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
-            label_font = 0.55 if out_w >= 640 else 0.45
+            label_font = 0.56 if out_w >= 640 else 0.46
 
             norm_u8 = temp_to_norm_u8(active_temp_frame, scale_min_int, scale_max_int, contrast=alpha)
             gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
@@ -632,7 +634,7 @@ def main() -> int:
                 ay = asy * scale + scale // 2
                 cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
                 cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
-                draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.9, (0, 220, 255), 1)
+                draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1)
 
             # Cursor probe readout and Delta-T (cursor minus anchor A)
             probe_temp = None
@@ -653,7 +655,7 @@ def main() -> int:
                             ax = anchor_sensor_pt[0] * scale + scale // 2
                             ay = anchor_sensor_pt[1] * scale + scale // 2
                             cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
-                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
+                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.95, (120, 255, 120), 1)
 
             if hud:
                 if temp_frames <= 1:
@@ -732,12 +734,8 @@ def main() -> int:
                 min_tracker.reset()
             elif action == "SCALE_UP":
                 scale = min(5, scale + 1)
-                if not fullscreen and not is_pi:
-                    cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
             elif action == "SCALE_DOWN":
                 scale = max(1, scale - 1)
-                if not fullscreen and not is_pi:
-                    cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
             elif action == "CONTRAST_UP":
                 alpha = min(3.0, round(alpha + 0.1, 1))
             elif action == "CONTRAST_DOWN":
@@ -775,10 +773,12 @@ def main() -> int:
                     video_writer = None
             elif action == "FULLSCREEN":
                 fullscreen = not fullscreen
-                prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL
-                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
-                if not fullscreen and not is_pi:
-                    cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
+                if fullscreen:
+                    cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+                else:
+                    cv2.destroyWindow(WINDOW_NAME)
+                    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+                    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
