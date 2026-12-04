@@ -1,0 +1,17 @@
+.
+├── tcview.py                  # Тонкая точка входа (~10 строк)
+└── tc001/
+    ├── __init__.py
+    ├── app.py                 # main() — запуск QApplication, CameraWorker и окна
+    ├── core/                  # (Шаг 1)
+    ├── hardware/              # (Шаг 2)
+    ├── processing/            # (Шаг 2)
+    ├── metrology/             # (Шаг 2)
+    ├── export/                # (Шаг 2)
+    ├── rendering/             # (Шаг 3)
+    └── ui/
+        ├── __init__.py
+        ├── theme.py           # HAS_BGR888, WIDGET_MAX_SIZE, build_dark_palette
+        ├── keymap.py          # PHYSICAL_KEY_GROUPS, match_qt_action
+        ├── canvas.py          # DarkCanvasWidget
+        └── main_window.py     # ThermalMainWindow
