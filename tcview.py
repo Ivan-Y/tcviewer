@@ -249,10 +249,10 @@ def is_raspberrypi() -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
-    parser.add_argument("--scale", type=int, default=4, help="Display scale multiplier (1..5)")
+    parser.add_argument("--scale", type=int, default=5, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
-    parser.add_argument("--blur", type=int, default=1, help="Initial blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.2, help="Initial contrast alpha (0.1..3.0)")
+    parser.add_argument("--blur", type=int, default=0, help="Initial blur level (0..10)")
+    parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -261,7 +261,7 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Temporal denoise averaging frames (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     )
-    parser.add_argument("--bilateral", action="store_true", help="Start with 3x3 bilateral filter enabled")
+    parser.add_argument("--no-bilateral", action="store_true", help="Start with 3x3 bilateral filter disabled")
     parser.add_argument(
         "--bilateral-temp-sigma",
         type=float,
@@ -401,7 +401,7 @@ def main() -> int:
     alpha = max(0.1, min(3.0, round(args.contrast, 1)))
     threshold = max(0.0, float(args.threshold))
     temp_frames = nearest_temporal_preset(args.temp_frames)
-    bilateral_enabled = bool(args.bilateral)
+    bilateral_enabled = not args.no_bilateral
     bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
     hud = not args.no_hud
 
