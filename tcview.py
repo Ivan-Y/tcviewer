@@ -4,12 +4,13 @@ Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry 
 Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
 toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
 stabilized min/max markers, cursor temperature readout, delta-T measurement between
-a pinned point (left click) and cursor, side colorbar legend, single-column HUD,
-and layout-independent US QWERTY hotkey handling.
+a pinned point (left click) and cursor, side colorbar legend with 1 C degree ticks on the left,
+single-column HUD, and layout-independent US QWERTY hotkey handling.
 """
 
 import argparse
 import io
+import math
 import os
 import time
 import cv2
@@ -319,7 +320,22 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     max_state = max_tracker.update(max_col, max_row, max_raw_c, show_max)
     min_state = min_tracker.update(min_col, min_row, min_raw_c, show_min)
 
-    return center_temp, avg_temp, max_state, min_state
+    return center_temp, avg_temp, max_state, min_state, max_raw_c, min_raw_c
+
+
+def compute_colorbar_bounds(max_state, min_state, frame_max_c: float, frame_min_c: float):
+    """
+    Scale max = ceil(max_marker_temp + 0.5) rounded up to integer degrees.
+    Scale min = floor(min_marker_temp - 0.5) rounded down to integer degrees.
+    """
+    max_ref = float(max_state[2]) if max_state is not None else float(frame_max_c)
+    min_ref = float(min_state[2]) if min_state is not None else float(frame_min_c)
+
+    t_max_int = int(math.ceil(max_ref + 0.5))
+    t_min_int = int(math.floor(min_ref - 0.5))
+    if t_max_int <= t_min_int:
+        t_max_int = t_min_int + 1
+    return t_min_int, t_max_int
 
 
 def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
@@ -355,21 +371,25 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
 def render_colorbar_panel(
     height: int,
     colormap_idx: int,
-    t_min: float,
-    t_max: float,
+    t_min_int: int,
+    t_max_int: int,
     anchor_temp=None,
     probe_temp=None,
     probe_bgr=None,
 ) -> np.ndarray:
     """
-    Renders a vertical temperature scale (Colorbar) with min/max labels and
-    aligns the cursor tick line and 'P' marker to the actual BGR color under the cursor.
+    Renders a vertical temperature scale (Colorbar) with integer degree labels
+    every 1 C to the left of the bar, bounds from ceil(max+0.5) / floor(min-0.5),
+    and tick markers for fixed point A and cursor probe P.
     """
-    panel_w = 96
-    bar_x0 = 10
+    left_label_w = 42
+    bar_x0 = left_label_w + 8
     bar_w = 18
-    top_pad = 24
-    bot_pad = 24
+    right_marker_w = 28
+    panel_w = bar_x0 + bar_w + right_marker_w
+
+    top_pad = 16
+    bot_pad = 16
     bar_h = max(40, height - top_pad - bot_pad)
 
     panel = np.zeros((height, panel_w, 3), dtype=np.uint8)
@@ -385,26 +405,36 @@ def render_colorbar_panel(
     panel[y0:y1, bar_x0 : bar_x0 + bar_w] = bar_colored
     cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), (200, 200, 200), 1)
 
-    span = max(0.2, float(t_max - t_min))
+    span = max(1, t_max_int - t_min_int)
     font = cv2.FONT_HERSHEY_SIMPLEX
-    f_scale = 0.40
+    f_scale = 0.36
 
     def temp_to_y(val: float) -> int:
-        ratio = (float(val) - float(t_min)) / span
+        ratio = (float(val) - float(t_min_int)) / float(span)
         ratio = max(0.0, min(1.0, ratio))
         return int(round(y1 - ratio * bar_h))
 
-    cv2.putText(panel, f"{t_max:.1f}C", (bar_x0, y0 - 7), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(panel, f"{t_min:.1f}C", (bar_x0, y1 + 15), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
+    # Draw 1-degree ticks and labels on the left side of the colorbar
+    min_px_gap = 11
+    last_drawn_y = None
+    for deg in range(t_max_int, t_min_int - 1, -1):
+        ty = temp_to_y(float(deg))
+        cv2.line(panel, (bar_x0 - 4, ty), (bar_x0, ty), (210, 210, 210), 1)
+        if last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap or deg in (t_max_int, t_min_int):
+            lbl = f"{deg}"
+            (tw, th), _ = cv2.getTextSize(lbl, font, f_scale, 1)
+            tx = max(3, bar_x0 - 7 - tw)
+            ty_text = max(th + 2, min(height - 3, ty + th // 2))
+            cv2.putText(panel, lbl, (tx, ty_text), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
+            last_drawn_y = ty
 
     if anchor_temp is not None:
         ay = temp_to_y(anchor_temp)
-        cv2.line(panel, (bar_x0 - 3, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
+        cv2.line(panel, (bar_x0 - 2, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
         cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
         if probe_bgr is not None:
-            # Match cursor color to the closest position along the colorbar gradient
             bar_col = bar_colored[:, bar_w // 2, :].astype(np.float32)
             target = np.asarray(probe_bgr, dtype=np.float32)
             best_idx = int(np.argmin(np.linalg.norm(bar_col - target, axis=1)))
@@ -412,13 +442,8 @@ def render_colorbar_panel(
         else:
             py = temp_to_y(probe_temp)
 
-        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
+        cv2.line(panel, (bar_x0 - 2, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
         cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
-        if probe_bgr is not None:
-            swatch_x0 = bar_x0 + bar_w + 20
-            swatch_y0 = max(2, min(height - 14, py - 5))
-            cv2.rectangle(panel, (swatch_x0, swatch_y0), (swatch_x0 + 10, swatch_y0 + 10), probe_bgr, -1)
-            cv2.rectangle(panel, (swatch_x0, swatch_y0), (swatch_x0 + 10, swatch_y0 + 10), (220, 220, 220), 1)
 
     return panel
 
@@ -541,15 +566,13 @@ def main() -> int:
             if bilateral_enabled:
                 active_temp_frame = apply_bilateral_3x3_temp(active_temp_frame, sigma_temp=bilateral_temp_sigma)
 
-            center_temp, avg_temp, max_state, min_state = extract_metrics(
+            center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
                 active_temp_frame, max_tracker, min_tracker, threshold
             )
 
-            scale_min_c = float(np.percentile(active_temp_frame, 2))
-            scale_max_c = float(np.percentile(active_temp_frame, 98))
-            if scale_max_c - scale_min_c < 0.5:
-                scale_min_c = float(np.min(active_temp_frame))
-                scale_max_c = float(np.max(active_temp_frame))
+            scale_min_int, scale_max_int = compute_colorbar_bounds(
+                max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
+            )
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
@@ -569,7 +592,6 @@ def main() -> int:
 
             heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
 
-            # Sample clean cursor color before drawing overlays/text
             probe_temp = None
             probe_bgr = None
             if hover_pos is not None:
@@ -677,8 +699,8 @@ def main() -> int:
                 bar_panel = render_colorbar_panel(
                     out_h,
                     colormap_idx=colormap_idx,
-                    t_min=scale_min_c,
-                    t_max=scale_max_c,
+                    t_min_int=scale_min_int,
+                    t_max_int=scale_max_int,
                     anchor_temp=anchor_temp,
                     probe_temp=probe_temp,
                     probe_bgr=probe_bgr,
