@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
-with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
+with a native PySide6 dark-theme window, non-blocking QThread camera capture,
 auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json or --config),
 screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C and rotation,
 +/-90 & 180 deg rotation + H/V mirroring with automatic portrait/landscape window fitting,
@@ -27,13 +26,7 @@ import threading
 import time
 import cv2
 import numpy as np
-from PyQt5 import QtCore, QtGui, QtWidgets
-import sys
-
-print("Executable:", sys.executable)
-print("Prefix:", sys.prefix)
-print("Base prefix:", sys.base_prefix)
-print("In venv:", sys.prefix != sys.base_prefix)
+from PySide6 import QtCore, QtGui, QtWidgets
 
 
 COLORMAPS = [
@@ -64,12 +57,15 @@ ISOTHERM_MODES = ("off", "above", "band")
 PROFILE_PATH = os.path.expanduser("~/.config/tc001_viewer.json")
 WINDOW_NAME = "TC001 Viewer"
 HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
+WIDGET_MAX_SIZE = getattr(QtWidgets, "QWIDGETSIZE_MAX", 16777215)
 
 
 def get_default_outdir() -> str:
     home = os.path.abspath(os.path.expanduser("~"))
     try:
-        pics = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.PicturesLocation)
+        pics = QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.StandardLocation.PicturesLocation
+        )
         if pics:
             pics_abs = os.path.abspath(os.path.expanduser(pics))
             if pics_abs != home:
@@ -116,16 +112,16 @@ PHYSICAL_KEY_GROUPS = {
     "SCALE_DOWN": {ord("c"), ord("C"), ord("с"), ord("С")},
     "CONTRAST_UP": {ord("f"), ord("F"), ord("а"), ord("А")},
     "CONTRAST_DOWN": {ord("v"), ord("V"), ord("м"), ord("М")},
-    "GAMMA_DOWN": {ord("1"), int(QtCore.Qt.Key_1)},
-    "GAMMA_UP": {ord("2"), int(QtCore.Qt.Key_2)},
-    "TREFL_DOWN": {ord("3"), int(QtCore.Qt.Key_3)},
-    "TREFL_UP": {ord("4"), int(QtCore.Qt.Key_4)},
-    "ISO_ALARM": {ord("5"), int(QtCore.Qt.Key_5)},
-    "ROTATE_CCW": {ord("6"), int(QtCore.Qt.Key_6)},
-    "ROTATE_CW": {ord("7"), int(QtCore.Qt.Key_7)},
-    "ROTATE_180": {ord("8"), int(QtCore.Qt.Key_8)},
-    "FLIP_H": {ord("9"), int(QtCore.Qt.Key_9)},
-    "FLIP_V": {ord("0"), int(QtCore.Qt.Key_0)},
+    "GAMMA_DOWN": {ord("1"), int(QtCore.Qt.Key.Key_1)},
+    "GAMMA_UP": {ord("2"), int(QtCore.Qt.Key.Key_2)},
+    "TREFL_DOWN": {ord("3"), int(QtCore.Qt.Key.Key_3)},
+    "TREFL_UP": {ord("4"), int(QtCore.Qt.Key.Key_4)},
+    "ISO_ALARM": {ord("5"), int(QtCore.Qt.Key.Key_5)},
+    "ROTATE_CCW": {ord("6"), int(QtCore.Qt.Key.Key_6)},
+    "ROTATE_CW": {ord("7"), int(QtCore.Qt.Key.Key_7)},
+    "ROTATE_180": {ord("8"), int(QtCore.Qt.Key.Key_8)},
+    "FLIP_H": {ord("9"), int(QtCore.Qt.Key.Key_9)},
+    "FLIP_V": {ord("0"), int(QtCore.Qt.Key.Key_0)},
     "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н")},
     "EMISS_UP": {ord("e"), ord("E"), ord("у"), ord("У")},
@@ -145,8 +141,8 @@ PHYSICAL_KEY_GROUPS = {
     "REC_START": {ord("r"), ord("R"), ord("к"), ord("К")},
     "REC_STOP": {ord("o"), ord("O"), ord("щ"), ord("Щ")},
     "FULLSCREEN": {ord("w"), ord("W"), ord("ц"), ord("Ц")},
-    "PAUSE": {ord(" "), int(QtCore.Qt.Key_Space)},
-    "QUIT": {27, int(QtCore.Qt.Key_Escape)},
+    "PAUSE": {ord(" "), int(QtCore.Qt.Key.Key_Space)},
+    "QUIT": {27, int(QtCore.Qt.Key.Key_Escape)},
 }
 
 KEYBINDINGS_LINES = [
@@ -218,14 +214,12 @@ def resolve_filesystem_path(path_arg: str, default_path: str) -> str:
 def make_hud_path_font() -> QtGui.QFont:
     font = QtGui.QFont()
     font.setPixelSize(11)
-    font.setStyleStrategy(QtGui.QFont.PreferAntialias)
+    font.setStyleStrategy(QtGui.QFont.StyleStrategy.PreferAntialias)
     return font
 
 
 def qt_text_width(fm: QtGui.QFontMetrics, text: str) -> int:
-    if hasattr(fm, "horizontalAdvance"):
-        return int(fm.horizontalAdvance(text))
-    return int(fm.width(text))
+    return int(fm.horizontalAdvance(text))
 
 
 def wrap_path_lines(
@@ -309,26 +303,33 @@ def render_path_lines_bgr(
     bg_qcolor = QtGui.QColor(int(bg_bgr[2]), int(bg_bgr[1]), int(bg_bgr[0]))
     fg_qcolor = QtGui.QColor(int(fg_bgr[2]), int(fg_bgr[1]), int(fg_bgr[0]))
 
-    qimg = QtGui.QImage(w, h, QtGui.QImage.Format_RGB32)
+    qimg = QtGui.QImage(w, h, QtGui.QImage.Format.Format_RGB32)
     qimg.fill(bg_qcolor)
 
     painter = QtGui.QPainter(qimg)
     try:
-        painter.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
         painter.setFont(qfont)
         painter.setPen(fg_qcolor)
         for idx, pline in enumerate(lines):
             rect = QtCore.QRect(0, idx * int(line_h), w, int(line_h))
-            painter.drawText(rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, pline)
+            painter.drawText(
+                rect,
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                pline,
+            )
     finally:
         painter.end()
 
     bpl = qimg.bytesPerLine()
-    raw_bytes = qimg.constBits().asstring(h * bpl)
-    arr = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((h, bpl))[:, : w * 4].reshape((h, w, 4))
+    raw_view = memoryview(qimg.constBits())[: h * bpl]
+    arr = np.frombuffer(raw_view, dtype=np.uint8).reshape((h, bpl))[:, : w * 4].reshape((h, w, 4))
     if sys.byteorder == "little":
-        return np.ascontiguousarray(arr[:, :, :3])
-    return np.ascontiguousarray(arr[:, :, 3:0:-1])
+        out = np.ascontiguousarray(arr[:, :, :3])
+    else:
+        out = np.ascontiguousarray(arr[:, :, 3:0:-1])
+    del raw_view, arr, qimg
+    return out
 
 
 def build_dark_palette() -> QtGui.QPalette:
@@ -339,47 +340,52 @@ def build_dark_palette() -> QtGui.QPalette:
     disabled = QtGui.QColor(120, 124, 134)
     highlight = QtGui.QColor(52, 108, 168)
 
-    palette.setColor(QtGui.QPalette.Window, bg)
-    palette.setColor(QtGui.QPalette.WindowText, text)
-    palette.setColor(QtGui.QPalette.Base, panel)
-    palette.setColor(QtGui.QPalette.AlternateBase, bg)
-    palette.setColor(QtGui.QPalette.ToolTipBase, panel)
-    palette.setColor(QtGui.QPalette.ToolTipText, text)
-    palette.setColor(QtGui.QPalette.Text, text)
-    palette.setColor(QtGui.QPalette.Button, panel)
-    palette.setColor(QtGui.QPalette.ButtonText, text)
-    palette.setColor(QtGui.QPalette.BrightText, QtGui.QColor(255, 90, 90))
-    palette.setColor(QtGui.QPalette.Link, QtGui.QColor(110, 180, 255))
-    palette.setColor(QtGui.QPalette.Highlight, highlight)
-    palette.setColor(QtGui.QPalette.HighlightedText, QtGui.QColor(255, 255, 255))
+    CR = QtGui.QPalette.ColorRole
+    CG = QtGui.QPalette.ColorGroup
 
-    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.WindowText, disabled)
-    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.Text, disabled)
-    palette.setColor(QtGui.QPalette.Disabled, QtGui.QPalette.ButtonText, disabled)
+    palette.setColor(CR.Window, bg)
+    palette.setColor(CR.WindowText, text)
+    palette.setColor(CR.Base, panel)
+    palette.setColor(CR.AlternateBase, bg)
+    palette.setColor(CR.ToolTipBase, panel)
+    palette.setColor(CR.ToolTipText, text)
+    palette.setColor(CR.Text, text)
+    palette.setColor(CR.Button, panel)
+    palette.setColor(CR.ButtonText, text)
+    palette.setColor(CR.BrightText, QtGui.QColor(255, 90, 90))
+    palette.setColor(CR.Link, QtGui.QColor(110, 180, 255))
+    palette.setColor(CR.Highlight, highlight)
+    palette.setColor(CR.HighlightedText, QtGui.QColor(255, 255, 255))
+
+    palette.setColor(CG.Disabled, CR.WindowText, disabled)
+    palette.setColor(CG.Disabled, CR.Text, disabled)
+    palette.setColor(CG.Disabled, CR.ButtonText, disabled)
     return palette
 
 
 def match_qt_action(event: QtGui.QKeyEvent):
     # Do not hijack system shortcuts like Ctrl+C, Ctrl+W, Alt+F4
-    if event.modifiers() & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier | QtCore.Qt.MetaModifier):
+    KM = QtCore.Qt.KeyboardModifier
+    if event.modifiers() & (KM.ControlModifier | KM.AltModifier | KM.MetaModifier):
         return None
 
+    K = QtCore.Qt.Key
     key_code = int(event.key())
     if key_code in PHYSICAL_KEY_GROUPS["QUIT"]:
         return "QUIT"
-    if key_code == int(QtCore.Qt.Key_Up):
+    if key_code == int(K.Key_Up):
         return "CAL_UP"
-    if key_code == int(QtCore.Qt.Key_Down):
+    if key_code == int(K.Key_Down):
         return "CAL_DOWN"
-    if key_code == int(QtCore.Qt.Key_Left):
+    if key_code == int(K.Key_Left):
         return "LOCK_LEFT"
-    if key_code == int(QtCore.Qt.Key_Right):
+    if key_code == int(K.Key_Right):
         return "LOCK_RIGHT"
-    if key_code == int(QtCore.Qt.Key_Space):
+    if key_code == int(K.Key_Space):
         return "PAUSE"
-    if key_code == int(QtCore.Qt.Key_Backspace):
+    if key_code == int(K.Key_Backspace):
         return "RESET_MEAS"
-    if key_code == int(QtCore.Qt.Key_Home):
+    if key_code == int(K.Key_Home):
         return "RESET_DISPLAY"
 
     candidates = set()
@@ -567,8 +573,8 @@ class TC001HardwareBridge:
 class CameraWorker(QtCore.QThread):
     """Non-blocking V4L2 camera capture thread with shape normalization and auto-reconnect."""
 
-    frame_available = QtCore.pyqtSignal()
-    status_changed = QtCore.pyqtSignal(bool, str)
+    frame_available = QtCore.Signal()
+    status_changed = QtCore.Signal(bool, str)
 
     def __init__(self, device_source: str, parent=None):
         super().__init__(parent)
@@ -2166,22 +2172,24 @@ class DarkCanvasWidget(QtWidgets.QWidget):
     and clickable HUD path copy cards.
     """
 
-    mouse_moved = QtCore.pyqtSignal(int, int)
-    mouse_left = QtCore.pyqtSignal()
-    anchor_set = QtCore.pyqtSignal(int, int)
-    anchor_cleared = QtCore.pyqtSignal()
-    roi_drag_started = QtCore.pyqtSignal(int, int)
-    roi_drag_updated = QtCore.pyqtSignal(int, int)
-    roi_drag_finished = QtCore.pyqtSignal(int, int)
-    roi_cleared = QtCore.pyqtSignal()
-    wheel_zoom = QtCore.pyqtSignal(int)
-    copy_path_clicked = QtCore.pyqtSignal(str)
+    mouse_moved = QtCore.Signal(int, int)
+    mouse_left = QtCore.Signal()
+    anchor_set = QtCore.Signal(int, int)
+    anchor_cleared = QtCore.Signal()
+    roi_drag_started = QtCore.Signal(int, int)
+    roi_drag_updated = QtCore.Signal(int, int)
+    roi_drag_finished = QtCore.Signal(int, int)
+    roi_cleared = QtCore.Signal()
+    wheel_zoom = QtCore.Signal(int)
+    copy_path_clicked = QtCore.Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        SP = QtWidgets.QSizePolicy.Policy
+        self.setSizePolicy(SP.Expanding, SP.Expanding)
         self._pixmap = None
+        self._img_buf = None
         self._source_w = 0
         self._source_h = 0
         self._draw_rect = QtCore.QRect()
@@ -2204,10 +2212,12 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 
         if HAS_BGR888:
             contig = np.ascontiguousarray(bgr_img)
-            qimg = QtGui.QImage(contig.data, w, h, w * 3, QtGui.QImage.Format_BGR888)
+            self._img_buf = contig
+            qimg = QtGui.QImage(contig.data, w, h, w * 3, QtGui.QImage.Format.Format_BGR888)
         else:
-            rgb = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB)
-            qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format_RGB888)
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr_img, cv2.COLOR_BGR2RGB))
+            self._img_buf = rgb
+            qimg = QtGui.QImage(rgb.data, w, h, w * 3, QtGui.QImage.Format.Format_RGB888)
 
         self._pixmap = QtGui.QPixmap.fromImage(qimg)
         self.update()
@@ -2229,6 +2239,11 @@ class DarkCanvasWidget(QtWidgets.QWidget):
         draw_x = (avail_w - draw_w) // 2
         draw_y = (avail_h - draw_h) // 2
         return QtCore.QRect(draw_x, draw_y, draw_w, draw_h)
+
+    @staticmethod
+    def _event_pos_xy(event: QtGui.QMouseEvent):
+        pos = event.position()
+        return int(pos.x()), int(pos.y())
 
     def _map_to_source(self, wx: int, wy: int, clamp: bool = False):
         rect = self._compute_draw_rect()
@@ -2257,16 +2272,17 @@ class DarkCanvasWidget(QtWidgets.QWidget):
         return None, None
 
     def _update_hover_cursor(self, sx: int, sy: int):
+        CS = QtCore.Qt.CursorShape
         key, full_path = self._find_copy_hit(sx, sy)
         if key is not None:
-            self.setCursor(QtCore.Qt.PointingHandCursor)
+            self.setCursor(CS.PointingHandCursor)
             self.setToolTip(f"Click to copy path:\n{full_path}")
             return
         self.setToolTip("")
         if sx >= 0 and sy >= 0 and self._heatmap_source_rect.contains(sx, sy):
-            self.setCursor(QtCore.Qt.CrossCursor)
+            self.setCursor(CS.CrossCursor)
         else:
-            self.setCursor(QtCore.Qt.ArrowCursor)
+            self.setCursor(CS.ArrowCursor)
 
     def paintEvent(self, event: QtGui.QPaintEvent):
         painter = QtGui.QPainter(self)
@@ -2277,11 +2293,12 @@ class DarkCanvasWidget(QtWidgets.QWidget):
         self._draw_rect = self._compute_draw_rect()
         if not self._draw_rect.isEmpty():
             if self._draw_rect.width() != self._source_w or self._draw_rect.height() != self._source_h:
-                painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+                painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
             painter.drawPixmap(self._draw_rect, self._pixmap)
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent):
-        mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=self._dragging_roi)
+        wx, wy = self._event_pos_xy(event)
+        mapped = self._map_to_source(wx, wy, clamp=self._dragging_roi)
         if mapped is not None:
             self._update_hover_cursor(mapped[0], mapped[1])
             self.mouse_moved.emit(mapped[0], mapped[1])
@@ -2292,19 +2309,22 @@ class DarkCanvasWidget(QtWidgets.QWidget):
     def leaveEvent(self, event: QtCore.QEvent):
         if not self._dragging_roi:
             self.setToolTip("")
-            self.setCursor(QtCore.Qt.ArrowCursor)
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
             self.mouse_left.emit()
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent):
-        if event.button() == QtCore.Qt.LeftButton:
-            if event.modifiers() & QtCore.Qt.ShiftModifier:
-                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=False)
+        MB = QtCore.Qt.MouseButton
+        KM = QtCore.Qt.KeyboardModifier
+        wx, wy = self._event_pos_xy(event)
+        if event.button() == MB.LeftButton:
+            if event.modifiers() & KM.ShiftModifier:
+                mapped = self._map_to_source(wx, wy, clamp=False)
                 if mapped is not None and mapped[0] >= 0 and self._heatmap_source_rect.contains(mapped[0], mapped[1]):
                     self._dragging_roi = True
                     self.roi_drag_started.emit(mapped[0], mapped[1])
             else:
-                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=False)
+                mapped = self._map_to_source(wx, wy, clamp=False)
                 if mapped is not None and mapped[0] >= 0:
                     key, _ = self._find_copy_hit(mapped[0], mapped[1])
                     if key is not None:
@@ -2312,18 +2332,19 @@ class DarkCanvasWidget(QtWidgets.QWidget):
                         event.accept()
                         return
                     self.anchor_set.emit(mapped[0], mapped[1])
-        elif event.button() == QtCore.Qt.RightButton:
+        elif event.button() == MB.RightButton:
             self._dragging_roi = False
-            if event.modifiers() & QtCore.Qt.ShiftModifier:
+            if event.modifiers() & KM.ShiftModifier:
                 self.roi_cleared.emit()
             else:
                 self.anchor_cleared.emit()
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent):
-        if event.button() == QtCore.Qt.LeftButton and self._dragging_roi:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton and self._dragging_roi:
             self._dragging_roi = False
-            mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=True)
+            wx, wy = self._event_pos_xy(event)
+            mapped = self._map_to_source(wx, wy, clamp=True)
             if mapped is not None:
                 self.roi_drag_finished.emit(mapped[0], mapped[1])
         super().mouseReleaseEvent(event)
@@ -2338,7 +2359,7 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 
 
 class ThermalMainWindow(QtWidgets.QMainWindow):
-    """Dark-themed PyQt5 main window with portrait/landscape adaptation and forced D/C centering."""
+    """Dark-themed PySide6 main window with portrait/landscape adaptation and forced D/C centering."""
 
     def __init__(
         self,
@@ -2505,7 +2526,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
     def _screen_available_client_size(self):
         app = QtWidgets.QApplication.instance()
         screen = app.primaryScreen() if app is not None else None
-        if app is not None and self.windowHandle() is not None and self.windowHandle().screen() is not None:
+        if self.windowHandle() is not None and self.windowHandle().screen() is not None:
             screen = self.windowHandle().screen()
         avail = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, 1920, 1080)
 
@@ -2789,9 +2810,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         cb = QtWidgets.QApplication.clipboard()
         if cb is not None:
-            cb.setText(path_str, QtGui.QClipboard.Clipboard)
+            CM = QtGui.QClipboard.Mode
+            cb.setText(path_str, CM.Clipboard)
             if cb.supportsSelection():
-                cb.setText(path_str, QtGui.QClipboard.Selection)
+                cb.setText(path_str, CM.Selection)
 
         self._copied_flash_key = key
         self._copied_flash_until = time.monotonic() + 1.5
@@ -3015,7 +3037,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self._snap_timer.stop()
             self._center_timer.stop()
             self.setMinimumSize(0, 0)
-            self.setMaximumSize(QtWidgets.QWIDGETSIZE_MAX, QtWidgets.QWIDGETSIZE_MAX)
+            self.setMaximumSize(WIDGET_MAX_SIZE, WIDGET_MAX_SIZE)
             self.showFullScreen()
             if not self.camera_online and self.last_display_img is None:
                 self._render_offline_if_needed()
@@ -3067,6 +3089,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         if action is None:
             super().keyPressEvent(event)
             return
+
+        KM = QtCore.Qt.KeyboardModifier
 
         if action == "QUIT":
             if self.fullscreen:
@@ -3175,16 +3199,16 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     self._recompute_cached_processed_temp()
                     return
         elif action == "CAL_UP":
-            step = 0.1 if (event.modifiers() & QtCore.Qt.ShiftModifier) else 0.5
+            step = 0.1 if (event.modifiers() & KM.ShiftModifier) else 0.5
             if self._adjust_calibration(+step):
                 return
         elif action == "CAL_DOWN":
-            step = 0.1 if (event.modifiers() & QtCore.Qt.ShiftModifier) else 0.5
+            step = 0.1 if (event.modifiers() & KM.ShiftModifier) else 0.5
             if self._adjust_calibration(-step):
                 return
         elif action == "LOCK_LEFT":
             if self.scale_bounds.locked:
-                if event.modifiers() & QtCore.Qt.ShiftModifier:
+                if event.modifiers() & KM.ShiftModifier:
                     self.scale_bounds.adjust_locked(widen_c=-1)
                 else:
                     self.scale_bounds.adjust_locked(shift_c=-1)
@@ -3192,7 +3216,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self._set_alert("PRESS (L) TO LOCK SCALE FIRST", 2.0)
         elif action == "LOCK_RIGHT":
             if self.scale_bounds.locked:
-                if event.modifiers() & QtCore.Qt.ShiftModifier:
+                if event.modifiers() & KM.ShiftModifier:
                     self.scale_bounds.adjust_locked(widen_c=+1)
                 else:
                     self.scale_bounds.adjust_locked(shift_c=+1)
@@ -3770,7 +3794,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.video_writer.write(display_img)
                 self._rec_frames_written += 1
 
-    @QtCore.pyqtSlot()
+    @QtCore.Slot()
     def on_frame_available(self):
         frame = self.worker.take_latest_frame()
         if frame is None:
@@ -3863,7 +3887,7 @@ def main() -> int:
     worker = CameraWorker(device_source)
     window = ThermalMainWindow(args, cfg, worker, save_dir=save_dir, profile_path=profile_path)
     window.show()
-    return app.exec_()
+    return app.exec()
 
 
 if __name__ == "__main__":
