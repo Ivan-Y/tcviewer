@@ -2,15 +2,15 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
-auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json),
+auto-reconnect, persistent JSON profile (~/.config/tc001_viewer.json or --config),
 screen-aware 2X..5X mouse-resizable scaling with forced centering on D/C and rotation,
 +/-90 & 180 deg rotation + H/V mirroring with automatic portrait/landscape window fitting,
-fixed-size left HUD sidebar, FFC shutter freeze & stream freeze detection,
-pause/freeze frame (Space), A->P line temperature profile with min/max markers
-and status bar readout, PNG+NPY+CSV+JSON snapshots, time-paced video recording,
-calibration offset (+/-10 C), emissivity & T_refl, Celsius/Kelvin switching,
-gamma + contrast + Gaussian blur (0.0..2.0 step 0.5), isotherm + alarm,
-locked scale range shifting, ROI stats, and optional High/Low gain bridge.
+fixed-size left HUD sidebar with wrapped & clickable copyable SAVE/CONFIG paths,
+FFC shutter freeze & stream freeze detection, pause/freeze frame (Space),
+A->P line temperature profile with min/max markers and status bar readout,
+PNG+NPY+CSV+JSON snapshots, time-paced video recording, calibration offset (+/-10 C),
+emissivity & T_refl, Celsius/Kelvin switching, gamma + contrast + Gaussian blur (0.0..2.0 step 0.5),
+isotherm + alarm, locked scale range shifting, ROI stats, and optional High/Low gain bridge.
 """
 
 import argparse
@@ -181,6 +181,83 @@ def format_delta_01(delta_val: float, signed: bool = False) -> str:
         sign = "+" if val >= 0.0 else ""
         return f"{sign}{val:.1f}"
     return f"{val:.1f}"
+
+
+def resolve_filesystem_path(path_arg: str, default_path: str) -> str:
+    raw = str(path_arg).strip() if path_arg is not None else ""
+    if not raw:
+        raw = default_path
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def wrap_path_lines(
+    path_str: str,
+    max_width_px: int,
+    font: int,
+    font_scale: float,
+    thickness: int = 1,
+    max_lines: int = 4,
+):
+    """
+    Wraps a filesystem path onto multiple lines to fit within `max_width_px`,
+    preferring splits after '/' or '\\' and falling back to character splits for long segments.
+    """
+    if not path_str:
+        return [""]
+
+    def text_w(s: str) -> int:
+        return cv2.getTextSize(s, font, font_scale, thickness)[0][0]
+
+    # Tokenize keeping path separators attached to the segment end
+    tokens = []
+    cur = []
+    for ch in path_str:
+        cur.append(ch)
+        if ch in ("/", "\\"):
+            tokens.append("".join(cur))
+            cur.clear()
+    if cur:
+        tokens.append("".join(cur))
+
+    lines = []
+    line_buf = ""
+    for tok in tokens:
+        cand = line_buf + tok
+        if text_w(cand) <= max_width_px:
+            line_buf = cand
+            continue
+
+        if line_buf:
+            lines.append(line_buf)
+            line_buf = ""
+
+        if text_w(tok) <= max_width_px:
+            line_buf = tok
+        else:
+            # Segment itself is wider than max_width_px -> split by characters
+            chunk = ""
+            for ch in tok:
+                if text_w(chunk + ch) <= max_width_px or not chunk:
+                    chunk += ch
+                else:
+                    lines.append(chunk)
+                    chunk = ch
+            line_buf = chunk
+
+    if line_buf:
+        lines.append(line_buf)
+
+    if max_lines > 0 and len(lines) > max_lines:
+        kept = lines[: max_lines - 1]
+        tail_source = "".join(lines[max_lines - 1 :])
+        # Keep the tail of the path so the filename / final folder remains visible
+        trimmed = tail_source
+        while trimmed and text_w("..." + trimmed) > max_width_px:
+            trimmed = trimmed[1:]
+        kept.append("..." + trimmed if trimmed else "...")
+        return kept
+
+    return lines or [path_str]
 
 
 def build_dark_palette() -> QtGui.QPalette:
@@ -726,13 +803,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clean-snap", action="store_true", help="Also save a HUD-free PNG on snapshot")
     parser.add_argument("--no-csv", action="store_true", help="Do not export .csv temperature matrix on snapshot")
     parser.add_argument("--no-meta", action="store_true", help="Do not export .json metadata on snapshot")
-    parser.add_argument("--no-profile", action="store_true", help="Do not load or save ~/.config/tc001_viewer.json")
-    parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
+    parser.add_argument("--no-profile", action="store_true", help="Do not load or save the JSON config profile")
+    parser.add_argument(
+        "--config",
+        "--profile",
+        dest="profile_path",
+        type=str,
+        default=PROFILE_PATH,
+        help=f"Path to JSON config/profile file (default: {PROFILE_PATH})",
+    )
+    parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings (default: current directory)")
     return parser.parse_args()
 
 
-def merge_profile_and_args(args: argparse.Namespace) -> dict:
-    cfg = dict(DEFAULT_PROFILE) if args.no_profile else load_user_profile(PROFILE_PATH)
+def merge_profile_and_args(args: argparse.Namespace, profile_path: str) -> dict:
+    cfg = dict(DEFAULT_PROFILE) if args.no_profile else load_user_profile(profile_path)
     for key in DEFAULT_PROFILE:
         val = getattr(args, key, None)
         if val is not None:
@@ -742,14 +827,16 @@ def merge_profile_and_args(args: argparse.Namespace) -> dict:
     return cfg
 
 
-def print_terminal_help():
+def print_terminal_help(save_dir: str, profile_path: str, no_profile: bool):
     print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
-    print("  LMB         : SET ANCHOR POINT A")
+    print("  LMB         : SET ANCHOR POINT A / CLICK [COPY] IN HUD TO COPY PATH")
     print("  RMB         : CLEAR ANCHOR POINT A")
     print("  SHIFT + LMB : DRAG ROI BOX (MIN / AVG / MAX)")
     print("  SHIFT + RMB : CLEAR ROI BOX")
+    print(f"  SAVE PATH   : {save_dir}")
+    print(f"  CONFIG PATH : {profile_path}{' (DISABLED)' if no_profile else ''}")
     print("================================================\n")
 
 
@@ -1585,15 +1672,16 @@ def render_colorbar_panel(
     return panel
 
 
-def compute_hud_layout(sections_structure) -> dict:
+def compute_hud_layout(sections_structure, path_items=None) -> dict:
     """
     Computes constant, scale-invariant left HUD dimensions (width, minimum required height,
-    and font/line metrics at 0.8x scale) so the left panel never shrinks or clips vertically.
+    wrapped path lines, and font/line metrics) so the left panel never shrinks or clips vertically.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     font_scale = 0.40  # 0.8x of legacy 0.50
     hdr_scale = 0.35
+    path_scale = 0.34
 
     pad_x, pad_y = 10, 5
     col_gap, key_gap = 8, 12
@@ -1604,6 +1692,7 @@ def compute_hud_layout(sections_structure) -> dict:
     (key_tmpl_w, key_h), key_b = cv2.getTextSize("L/LT-RT", font, font_scale, thickness)
     (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/RMB", font, font_scale, thickness)
     (_, hdr_h), hdr_base = cv2.getTextSize("METROLOGY", font, hdr_scale, thickness)
+    (_, path_h), path_base = cv2.getTextSize("/Ag", font, path_scale, thickness)
 
     max_lbl_w = lbl_tmpl_w
     max_val_w = val_tmpl_w
@@ -1628,17 +1717,39 @@ def compute_hud_layout(sections_structure) -> dict:
 
     line_h = max(13, max_ascent + max_descent + row_pad)
     hdr_line_h = max(11, hdr_h + hdr_base + hdr_pad)
+    path_line_h = max(11, path_h + path_base + 2)
     right_block_w = max(max_val_w + key_gap + max_key_w, max_valueless_key_w)
     panel_w = pad_x * 2 + max_lbl_w + col_gap + right_block_w
 
     total_rows = sum(len(rows) for _, rows in sections_structure)
     num_sections = len(sections_structure)
     num_seps = max(0, num_sections - 1)
+
+    path_inner_pad_x = 4
+    path_max_text_w = max(80, int(panel_w) - pad_x * 2 - path_inner_pad_x * 2)
+    wrapped_paths = []
+    paths_total_h = 0
+    if path_items:
+        paths_total_h += 4  # gap above path cards inside SYSTEM
+        for key, label, full_path, dimmed in path_items:
+            lines = wrap_path_lines(full_path, path_max_text_w, font, path_scale, thickness, max_lines=4)
+            wrapped_paths.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "full_path": full_path,
+                    "lines": lines,
+                    "dimmed": bool(dimmed),
+                }
+            )
+            paths_total_h += line_h + len(lines) * path_line_h + 6
+
     min_required_h = (
         pad_y * 2
         + num_sections * hdr_line_h
         + num_seps * (sep_gap + 2)
         + total_rows * line_h
+        + paths_total_h
         + 4
     )
 
@@ -1647,6 +1758,7 @@ def compute_hud_layout(sections_structure) -> dict:
         "min_h": int(min_required_h),
         "font_scale": font_scale,
         "hdr_scale": hdr_scale,
+        "path_scale": path_scale,
         "pad_x": pad_x,
         "pad_y": pad_y,
         "col_gap": col_gap,
@@ -1657,19 +1769,32 @@ def compute_hud_layout(sections_structure) -> dict:
         "line_h": line_h,
         "hdr_h": hdr_h,
         "hdr_line_h": hdr_line_h,
+        "path_h": path_h,
+        "path_base": path_base,
+        "path_line_h": path_line_h,
+        "path_inner_pad_x": path_inner_pad_x,
         "sep_gap": sep_gap,
+        "wrapped_paths": wrapped_paths,
     }
 
 
-def render_hud_panel(height: int, hud_layout: dict, sections) -> np.ndarray:
+def render_hud_panel(
+    height: int,
+    hud_layout: dict,
+    sections,
+    hovered_copy_key: str = None,
+    copied_flash_key: str = None,
+):
     """
     Renders the fixed-font, fixed-width left HUD panel inside `height` (>= hud_layout['min_h']).
+    Returns (panel_bgr, copy_hitboxes) where copy_hitboxes maps key -> (QRect, full_path).
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 1
     panel_w = hud_layout["panel_w"]
     font_scale = hud_layout["font_scale"]
     hdr_scale = hud_layout["hdr_scale"]
+    path_scale = hud_layout["path_scale"]
     pad_x = hud_layout["pad_x"]
     pad_y = hud_layout["pad_y"]
     col_gap = hud_layout["col_gap"]
@@ -1680,7 +1805,12 @@ def render_hud_panel(height: int, hud_layout: dict, sections) -> np.ndarray:
     line_h = hud_layout["line_h"]
     hdr_h = hud_layout["hdr_h"]
     hdr_line_h = hud_layout["hdr_line_h"]
+    path_h = hud_layout["path_h"]
+    path_base = hud_layout["path_base"]
+    path_line_h = hud_layout["path_line_h"]
+    path_inner_pad_x = hud_layout["path_inner_pad_x"]
     sep_gap = hud_layout["sep_gap"]
+    wrapped_paths = hud_layout.get("wrapped_paths", [])
 
     panel_h = max(int(height), hud_layout["min_h"])
     panel = np.zeros((panel_h, panel_w, 3), dtype=np.uint8)
@@ -1718,13 +1848,64 @@ def render_hud_panel(height: int, hud_layout: dict, sections) -> np.ndarray:
 
             y_cursor += line_h
 
-    return panel
+    copy_hitboxes = {}
+    if wrapped_paths:
+        y_cursor += 4
+        box_x0 = pad_x
+        box_x1 = panel_w - pad_x - 1
+        for item in wrapped_paths:
+            key = item["key"]
+            label = item["label"]
+            full_path = item["full_path"]
+            lines = item["lines"]
+            dimmed = item["dimmed"]
+
+            card_h = line_h + len(lines) * path_line_h + 3
+            if y_cursor + card_h >= panel_h:
+                break
+
+            is_copied = copied_flash_key == key
+            is_hovered = hovered_copy_key == key
+
+            box_y0 = y_cursor
+            box_y1 = y_cursor + card_h - 1
+            bg_col = (26, 36, 30) if is_copied else ((26, 30, 38) if is_hovered else (20, 21, 25))
+            border_col = (80, 230, 145) if is_copied else ((100, 165, 230) if is_hovered else (44, 46, 54))
+            cv2.rectangle(panel, (box_x0, box_y0), (box_x1, box_y1), bg_col, -1)
+            cv2.rectangle(panel, (box_x0, box_y0), (box_x1, box_y1), border_col, 1)
+
+            hdr_text_x = box_x0 + path_inner_pad_x
+            hdr_text_y = box_y0 + (line_h - (max_ascent + max_descent)) // 2 + max_ascent
+            lbl_col = (155, 160, 170) if dimmed else (185, 195, 210)
+            cv2.putText(panel, label, (hdr_text_x, hdr_text_y), font, hdr_scale, lbl_col, thickness, cv2.LINE_AA)
+
+            badge_txt = "[COPIED!]" if is_copied else "[COPY]"
+            badge_col = (80, 255, 160) if is_copied else ((150, 230, 255) if is_hovered else (135, 185, 240))
+            (bw, _), _ = cv2.getTextSize(badge_txt, font, hdr_scale, thickness)
+            badge_x = box_x1 - path_inner_pad_x - bw
+            cv2.putText(panel, badge_txt, (badge_x, hdr_text_y), font, hdr_scale, badge_col, thickness, cv2.LINE_AA)
+
+            line_y = box_y0 + line_h
+            path_col = (145, 150, 160) if (dimmed and not is_hovered and not is_copied) else ((240, 245, 255) if is_hovered else (210, 216, 226))
+            for pline in lines:
+                py_text = line_y + (path_line_h - (path_h + path_base)) // 2 + path_h
+                cv2.putText(panel, pline, (hdr_text_x, py_text), font, path_scale, path_col, thickness, cv2.LINE_AA)
+                line_y += path_line_h
+
+            copy_hitboxes[key] = (
+                QtCore.QRect(box_x0, box_y0, box_x1 - box_x0 + 1, box_y1 - box_y0 + 1),
+                full_path,
+            )
+            y_cursor += card_h + 3
+
+    return panel, copy_hitboxes
 
 
 class DarkCanvasWidget(QtWidgets.QWidget):
     """
     Custom canvas widget supporting crisp 1:1 rendering during windowed mode / mouse drag,
-    aspect-ratio-preserving fullscreen scaling, leaveEvent cleanup, and CrossCursor over heatmap.
+    aspect-ratio-preserving fullscreen scaling, leaveEvent cleanup, CrossCursor over heatmap,
+    and clickable HUD path copy cards.
     """
 
     mouse_moved = QtCore.pyqtSignal(int, int)
@@ -1736,6 +1917,7 @@ class DarkCanvasWidget(QtWidgets.QWidget):
     roi_drag_finished = QtCore.pyqtSignal(int, int)
     roi_cleared = QtCore.pyqtSignal()
     wheel_zoom = QtCore.pyqtSignal(int)
+    copy_path_clicked = QtCore.pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1746,11 +1928,15 @@ class DarkCanvasWidget(QtWidgets.QWidget):
         self._source_h = 0
         self._draw_rect = QtCore.QRect()
         self._heatmap_source_rect = QtCore.QRect()
+        self._copy_hitboxes = {}
         self._dragging_roi = False
         self._fullscreen = False
 
     def set_heatmap_source_rect(self, rect: QtCore.QRect):
         self._heatmap_source_rect = QtCore.QRect(rect)
+
+    def set_copy_hitboxes(self, hitboxes: dict):
+        self._copy_hitboxes = dict(hitboxes) if hitboxes else {}
 
     def set_bgr_frame(self, bgr_img: np.ndarray, fullscreen: bool = False):
         h, w = bgr_img.shape[:2]
@@ -1803,7 +1989,21 @@ class DarkCanvasWidget(QtWidgets.QWidget):
             sy = max(0, min(self._source_h - 1, sy))
         return sx, sy
 
+    def _find_copy_hit(self, sx: int, sy: int):
+        if sx < 0 or sy < 0:
+            return None, None
+        for key, (rect, full_path) in self._copy_hitboxes.items():
+            if rect.contains(sx, sy):
+                return key, full_path
+        return None, None
+
     def _update_hover_cursor(self, sx: int, sy: int):
+        key, full_path = self._find_copy_hit(sx, sy)
+        if key is not None:
+            self.setCursor(QtCore.Qt.PointingHandCursor)
+            self.setToolTip(f"Click to copy path:\n{full_path}")
+            return
+        self.setToolTip("")
         if sx >= 0 and sy >= 0 and self._heatmap_source_rect.contains(sx, sy):
             self.setCursor(QtCore.Qt.CrossCursor)
         else:
@@ -1832,6 +2032,7 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 
     def leaveEvent(self, event: QtCore.QEvent):
         if not self._dragging_roi:
+            self.setToolTip("")
             self.setCursor(QtCore.Qt.ArrowCursor)
             self.mouse_left.emit()
         super().leaveEvent(event)
@@ -1846,6 +2047,11 @@ class DarkCanvasWidget(QtWidgets.QWidget):
             else:
                 mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=False)
                 if mapped is not None and mapped[0] >= 0:
+                    key, _ = self._find_copy_hit(mapped[0], mapped[1])
+                    if key is not None:
+                        self.copy_path_clicked.emit(key)
+                        event.accept()
+                        return
                     self.anchor_set.emit(mapped[0], mapped[1])
         elif event.button() == QtCore.Qt.RightButton:
             self._dragging_roi = False
@@ -1875,10 +2081,19 @@ class DarkCanvasWidget(QtWidgets.QWidget):
 class ThermalMainWindow(QtWidgets.QMainWindow):
     """Dark-themed PyQt5 main window with portrait/landscape adaptation and forced D/C centering."""
 
-    def __init__(self, args: argparse.Namespace, cfg: dict, worker: CameraWorker):
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        cfg: dict,
+        worker: CameraWorker,
+        save_dir: str,
+        profile_path: str,
+    ):
         super().__init__()
         self.args = args
         self.worker = worker
+        self.save_dir = save_dir
+        self.profile_path = profile_path
         self.hw_bridge = TC001HardwareBridge()
 
         self.setWindowTitle(WINDOW_NAME)
@@ -1941,6 +2156,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         self.hover_pos = None
         self.last_hud_w = 0
+        self.hud_copy_hitboxes = {}
+        self._hovered_copy_key = None
+        self._copied_flash_key = None
+        self._copied_flash_until = 0.0
         self.anchor_sensor_pt = None
         self.roi_sensor_rect = None
         self._roi_drag_start = None
@@ -1969,9 +2188,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._desired_scale = max(MIN_SCALE, min(MAX_SCALE, float(cfg["scale"])))
         self.scale = self._desired_scale
 
-        # Precompute fixed HUD dimensions & minimum required height
+        # Precompute fixed HUD dimensions & minimum required height (including wrapped paths)
         sample_sections = self._build_hud_sections(auto_thr=1.0, iso_pct=0.0, cmap_name="JET")
-        self.hud_layout = compute_hud_layout(sample_sections)
+        cfg_label = "CONFIG (OFF)" if self.args.no_profile else "CONFIG PATH"
+        path_items = [
+            ("save_dir", "SAVE PATH", self.save_dir, False),
+            ("config_path", cfg_label, self.profile_path, bool(self.args.no_profile)),
+        ]
+        self.hud_layout = compute_hud_layout(sample_sections, path_items=path_items)
 
         self.scale = self._clamp_scale(self._desired_scale)
 
@@ -1983,6 +2207,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self._center_timer.setSingleShot(True)
         self._center_timer.timeout.connect(self._recenter_to_expected)
 
+        self._copy_flash_timer = QtCore.QTimer(self)
+        self._copy_flash_timer.setSingleShot(True)
+        self._copy_flash_timer.timeout.connect(self._on_copy_flash_expired)
+
         self.canvas.mouse_moved.connect(self._on_mouse_move)
         self.canvas.mouse_left.connect(self._on_mouse_left)
         self.canvas.anchor_set.connect(self._on_anchor_set)
@@ -1992,6 +2220,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.canvas.roi_drag_finished.connect(self._on_roi_drag_finish)
         self.canvas.roi_cleared.connect(self._on_roi_clear)
         self.canvas.wheel_zoom.connect(self._on_wheel_zoom)
+        self.canvas.copy_path_clicked.connect(self._on_copy_path_clicked)
 
         self.worker.frame_available.connect(self.on_frame_available)
         self.worker.status_changed.connect(self.on_camera_status)
@@ -2243,22 +2472,58 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             return
         w, h = self._heatmap_dims()
         self.last_hud_w = 0
+        self.hud_copy_hitboxes = {}
         blank = np.zeros((h, w, 3), dtype=np.uint8)
         blank[:, :] = (18, 18, 22)
         draw_outlined_text(blank, self.camera_status_msg, (20, h // 2), 0.50, (80, 120, 255), 1)
+        self.canvas.set_copy_hitboxes({})
         self.canvas.set_heatmap_source_rect(QtCore.QRect())
         self.canvas.set_bgr_frame(blank, fullscreen=self.fullscreen)
+
+    def _find_hovered_copy_key(self, x: int, y: int):
+        for key, (rect, _) in self.hud_copy_hitboxes.items():
+            if rect.contains(x, y):
+                return key
+        return None
+
+    def _on_copy_flash_expired(self):
+        self._copied_flash_key = None
+        if self.paused:
+            self._rerender_cached_temp()
+
+    def _on_copy_path_clicked(self, key: str):
+        if key == "save_dir":
+            path_str = self.save_dir
+        elif key == "config_path":
+            path_str = self.profile_path
+        else:
+            return
+
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is not None:
+            cb.setText(path_str, QtGui.QClipboard.Clipboard)
+            if cb.supportsSelection():
+                cb.setText(path_str, QtGui.QClipboard.Selection)
+
+        self._copied_flash_key = key
+        self._copied_flash_until = time.monotonic() + 1.5
+        self._copy_flash_timer.start(1550)
+        if self.paused:
+            self._rerender_cached_temp()
 
     def _on_mouse_move(self, x: int, y: int):
         if x < 0 or y < 0:
             self.hover_pos = None
+            self._hovered_copy_key = None
         else:
             self.hover_pos = (int(x), int(y))
+            self._hovered_copy_key = self._find_hovered_copy_key(int(x), int(y))
         if self.paused:
             self._rerender_cached_temp()
 
     def _on_mouse_left(self):
         self.hover_pos = None
+        self._hovered_copy_key = None
         if self.paused:
             self._rerender_cached_temp()
 
@@ -2695,7 +2960,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 clean = self.last_clean_img if self.args.clean_snap else None
                 meta = None if self.args.no_meta else self._build_snapshot_metadata()
                 ok, snap_res = save_snapshot(
-                    self.args.outdir,
+                    self.save_dir,
                     self.last_processed_temp,
                     self.last_display_img,
                     clean_image=clean,
@@ -2708,7 +2973,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "REC_START" and not self.recording:
             if self.last_display_img is not None:
                 disp_h, disp_w = self.last_display_img.shape[:2]
-                writer, _ = create_video_writer(self.args.outdir, disp_w, disp_h)
+                writer, _ = create_video_writer(self.save_dir, disp_w, disp_h)
                 if writer is not None:
                     self.video_writer = writer
                     self.recording = True
@@ -3096,6 +3361,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             elapsed_sec = self._active_record_elapsed()
             self.elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
 
+        active_copied_key = self._copied_flash_key if time.monotonic() < self._copied_flash_until else None
+        if active_copied_key is None:
+            self._copied_flash_key = None
+
         main_parts = []
         if self.hud:
             sections = self._build_hud_sections(
@@ -3103,9 +3372,18 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 iso_pct=iso_pct,
                 cmap_name=cmap_name,
             )
-            hud_panel = render_hud_panel(out_h, self.hud_layout, sections)
+            hud_panel, copy_hitboxes = render_hud_panel(
+                out_h,
+                self.hud_layout,
+                sections,
+                hovered_copy_key=self._hovered_copy_key,
+                copied_flash_key=active_copied_key,
+            )
             self.last_hud_w = hud_panel.shape[1]
+            self.hud_copy_hitboxes = copy_hitboxes
             main_parts.append(hud_panel)
+        else:
+            self.hud_copy_hitboxes = {}
 
         main_parts.append(heatmap)
 
@@ -3158,6 +3436,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         display_img = np.vstack([main_scene, status_bar])
         self.last_display_img = display_img
 
+        self.canvas.set_copy_hitboxes(self.hud_copy_hitboxes)
         self.canvas.set_heatmap_source_rect(QtCore.QRect(self.last_hud_w, 0, out_w, out_h))
         self.canvas.set_bgr_frame(display_img, fullscreen=self.fullscreen)
 
@@ -3221,10 +3500,11 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event: QtGui.QCloseEvent):
         if not self.args.no_profile:
-            save_user_profile(self._export_profile_dict(), PROFILE_PATH)
+            save_user_profile(self._export_profile_dict(), self.profile_path)
         self.offline_timer.stop()
         self._snap_timer.stop()
         self._center_timer.stop()
+        self._copy_flash_timer.stop()
         if self.video_writer is not None:
             self.video_writer.release()
             self.video_writer = None
@@ -3236,8 +3516,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
 def main() -> int:
     args = parse_args()
-    cfg = merge_profile_and_args(args)
-    print_terminal_help()
+    save_dir = resolve_filesystem_path(args.outdir, ".")
+    profile_path = resolve_filesystem_path(args.profile_path, PROFILE_PATH)
+    cfg = merge_profile_and_args(args, profile_path)
+    print_terminal_help(save_dir, profile_path, args.no_profile)
 
     device_source = resolve_video_device(args.device)
     app = QtWidgets.QApplication(sys.argv)
@@ -3245,7 +3527,7 @@ def main() -> int:
     app.setPalette(build_dark_palette())
 
     worker = CameraWorker(device_source)
-    window = ThermalMainWindow(args, cfg, worker)
+    window = ThermalMainWindow(args, cfg, worker, save_dir=save_dir, profile_path=profile_path)
     window.show()
     return app.exec_()
 
