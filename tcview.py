@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
-Based on Les Wright's PyThermalCamera v4.2 parser and layout.
+Includes temporal denoising, optional unsharp sharpening, stabilized min/max markers,
+cursor temperature readout, terminal keybind help, and on-screen HUD keybinds.
 """
 
 import argparse
@@ -30,6 +31,21 @@ SENSOR_W = 256
 SENSOR_H = 192
 WINDOW_NAME = "Thermal"
 
+KEYBINDINGS_LINES = [
+    "a / z : Blur + / -",
+    "s / x : Threshold + / -",
+    "d / c : Scale + / -",
+    "f / v : Contrast + / -",
+    "t     : Temporal denoise on/off",
+    "u     : Unsharp sharpen on/off",
+    "m     : Next colormap",
+    "h     : Toggle HUD",
+    "p     : Snapshot PNG",
+    "r / o : Start / Stop AVI record",
+    "w     : Toggle Fullscreen",
+    "Esc   : Quit",
+]
+
 
 class ExtremumTracker:
     """Stabilizes min/max coordinates and temperatures against frame-to-frame noise."""
@@ -44,7 +60,6 @@ class ExtremumTracker:
         if not should_show and not self.active:
             return None
 
-        # Keep marker while within hysteresis band around threshold; reset cleanly when well below
         if not should_show and self.active:
             if len(self.samples) == 0:
                 self.active = False
@@ -71,6 +86,30 @@ class ExtremumTracker:
         self.samples.clear()
 
 
+class TemporalTempFilter:
+    """Motion-aware temporal filter across consecutive temperature frames."""
+
+    def __init__(self, alpha_static: float = 0.25, alpha_fast: float = 0.75, delta_thresh: float = 1.2):
+        self.alpha_static = float(alpha_static)
+        self.alpha_fast = float(alpha_fast)
+        self.delta_thresh = float(delta_thresh)
+        self.state = None
+
+    def update(self, temp_frame: np.ndarray) -> np.ndarray:
+        cur = temp_frame.astype(np.float32, copy=False)
+        if self.state is None or self.state.shape != cur.shape:
+            self.state = cur.copy()
+            return self.state
+
+        diff = np.abs(cur - self.state)
+        weights = np.where(diff > self.delta_thresh, self.alpha_fast, self.alpha_static).astype(np.float32)
+        self.state = (1.0 - weights) * self.state + weights * cur
+        return self.state
+
+    def reset(self):
+        self.state = None
+
+
 def is_raspberrypi() -> bool:
     try:
         with io.open("/sys/firmware/devicetree/base/model", "r") as model_file:
@@ -82,45 +121,64 @@ def is_raspberrypi() -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Topdon TC001 Thermal Camera Viewer")
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
-    parser.add_argument("--scale", type=int, default=4, help="Display scale multiplier (1..5)")
+    parser.add_argument("--scale", type=int, default=3, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
-    parser.add_argument("--blur", type=int, default=1, help="Initial blur level (0..10)")
+    parser.add_argument("--blur", type=int, default=0, help="Initial blur level (0..10)")
     parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
+    parser.add_argument("--no-temporal", action="store_true", help="Start with temporal frame denoising disabled")
+    parser.add_argument("--sharpen", action="store_true", help="Start with light unsharp sharpening enabled")
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
+
+
+def print_terminal_help():
+    print("\n=== Topdon TC001 Viewer — Hotkeys ===")
+    for line in KEYBINDINGS_LINES:
+        print(f"  {line}")
+    print("=====================================\n")
 
 
 def raw_to_celsius(raw_values):
     return (raw_values / 64.0) - 273.15
 
 
-def extract_temperatures(thdata: np.ndarray):
-    """
-    Converts bottom telemetry frame (192x256x2) into Celsius array and key metrics.
-    """
+def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
     hi = thdata[..., 0].astype(np.uint16)
     lo = thdata[..., 1].astype(np.uint16)
     raw_frame = (lo << 8) | hi
-    temp_frame = raw_to_celsius(raw_frame.astype(np.float32))
+    return raw_to_celsius(raw_frame.astype(np.float32))
 
+
+def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tracker: ExtremumTracker, threshold: float):
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
-    # Spatial smoothing suppresses hot/cold single-pixel noise before extremum search
     temp_smooth = cv2.GaussianBlur(temp_frame, (5, 5), 0)
 
     min_idx = int(np.argmin(temp_smooth))
     min_row, min_col = divmod(min_idx, SENSOR_W)
-    min_temp = round(float(temp_frame[min_row, min_col]), 1)
+    min_raw_c = float(temp_frame[min_row, min_col])
 
     max_idx = int(np.argmax(temp_smooth))
     max_row, max_col = divmod(max_idx, SENSOR_W)
-    max_temp = round(float(temp_frame[max_row, max_col]), 1)
+    max_raw_c = float(temp_frame[max_row, max_col])
 
-    return temp_frame, center_temp, avg_temp, min_temp, (min_col, min_row), max_temp, (max_col, max_row)
+    show_max = max_raw_c > (avg_temp + threshold)
+    show_min = min_raw_c < (avg_temp - threshold)
+
+    max_state = max_tracker.update(max_col, max_row, max_raw_c, show_max)
+    min_state = min_tracker.update(min_col, min_row, min_raw_c, show_min)
+
+    return center_temp, avg_temp, max_state, min_state
+
+
+def apply_unsharp_mask(img: np.ndarray, amount: float = 0.45, radius: int = 1) -> np.ndarray:
+    ksize = radius * 2 + 1
+    blurred = cv2.GaussianBlur(img, (ksize, ksize), 0)
+    return cv2.addWeighted(img, 1.0 + amount, blurred, -amount, 0)
 
 
 def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
@@ -155,24 +213,29 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
 
 def main() -> int:
     args = parse_args()
-    is_pi = is_raspberrypi()
+    print_terminal_help()
 
+    is_pi = is_raspberrypi()
     scale = max(1, min(5, args.scale))
     colormap_idx = args.colormap % len(COLORMAPS)
     blur_level = max(0, args.blur)
     alpha = max(0.1, min(3.0, round(args.contrast, 1)))
     threshold = max(0.0, float(args.threshold))
+    temporal_enabled = not args.no_temporal
+    sharpen_enabled = bool(args.sharpen)
     hud = not args.no_hud
+
     fullscreen = False
     recording = False
     video_writer = None
     record_start = 0.0
     elapsed_str = "00:00:00"
     last_snap_str = "None"
-
     hover_pos = None
+
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
+    temp_filter = TemporalTempFilter(alpha_static=0.25, alpha_fast=0.75, delta_thresh=1.2)
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos
@@ -191,8 +254,6 @@ def main() -> int:
     cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse)
 
-    print("Controls: a/z blur | s/x threshold | d/c scale | f/v contrast | m colormap | h HUD | p snap | r/t rec | w fullscreen | Esc quit")
-
     try:
         while cap.isOpened():
             ret, frame = cap.read()
@@ -201,7 +262,12 @@ def main() -> int:
                 continue
 
             imdata, thdata = np.array_split(frame, 2)
-            temp_frame, center_temp, avg_temp, min_raw_c, min_pt, max_raw_c, max_pt = extract_temperatures(thdata)
+            raw_temp_frame = parse_raw_temp_frame(thdata)
+            active_temp_frame = temp_filter.update(raw_temp_frame) if temporal_enabled else raw_temp_frame
+
+            center_temp, avg_temp, max_state, min_state = extract_metrics(
+                active_temp_frame, max_tracker, min_tracker, threshold
+            )
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
@@ -214,6 +280,8 @@ def main() -> int:
             if blur_level > 0:
                 ksize = blur_level * 2 + 1
                 bgr_scaled = cv2.blur(bgr_scaled, (ksize, ksize))
+            if sharpen_enabled:
+                bgr_scaled = apply_unsharp_mask(bgr_scaled, amount=0.45, radius=1)
 
             heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
 
@@ -226,12 +294,6 @@ def main() -> int:
             draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 10, cy - 10), 0.45, (0, 255, 255), 1)
 
             # Stabilized floating max / min markers
-            show_max = max_raw_c > (avg_temp + threshold)
-            show_min = min_raw_c < (avg_temp - threshold)
-
-            max_state = max_tracker.update(max_pt[0], max_pt[1], max_raw_c, show_max)
-            min_state = min_tracker.update(min_pt[0], min_pt[1], min_raw_c, show_min)
-
             if max_state is not None:
                 scol, srow, smax_c = max_state
                 mx, my = scol * scale, srow * scale
@@ -251,26 +313,35 @@ def main() -> int:
                 hx, hy = hover_pos
                 sx = max(0, min(SENSOR_W - 1, hx // scale))
                 sy = max(0, min(SENSOR_H - 1, hy // scale))
-                probe_c = float(temp_frame[sy, sx])
+                probe_c = float(active_temp_frame[sy, sx])
                 if 0 <= hx < out_w and 0 <= hy < out_h:
                     draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 12, hy - 8), 0.42, (120, 255, 120), 1)
 
-            # HUD overlay
+            # HUD parameters + compact keybind help inside parameters box
             if hud:
-                cv2.rectangle(heatmap, (0, 0), (175, 124), (0, 0, 0), -1)
-                lines = [
+                param_lines = [
                     (f"Avg Temp: {avg_temp:.2f} C", (0, 255, 255)),
                     (f"Threshold: {threshold:.1f} C", (0, 255, 255)),
                     (f"Colormap: {cmap_name}", (0, 255, 255)),
-                    (f"Blur: {blur_level}", (0, 255, 255)),
-                    (f"Scaling: {scale}x", (0, 255, 255)),
+                    (f"Blur: {blur_level} | Sharp: {'ON' if sharpen_enabled else 'OFF'}", (0, 255, 255)),
+                    (f"TempNR: {'ON' if temporal_enabled else 'OFF'} | Scale: {scale}x", (0, 255, 255)),
                     (f"Contrast: {alpha:.1f}", (0, 255, 255)),
                     (f"Snapshot: {last_snap_str}", (0, 255, 255)),
                     (f"Recording: {elapsed_str}", (40, 40, 255) if recording else (200, 200, 200)),
+                    ("--- Keys ---", (160, 220, 255)),
+                    ("a/z Blur | s/x Thresh | d/c Scale", (210, 210, 210)),
+                    ("f/v Contr | t TempNR | u Sharp", (210, 210, 210)),
+                    ("m Pal | h HUD | p Snap | r/o Rec", (210, 210, 210)),
+                    ("w Fullscr | Esc Quit", (210, 210, 210)),
                 ]
-                for idx, (text, color) in enumerate(lines):
-                    y_pos = 14 + idx * 14
-                    cv2.putText(heatmap, text, (10, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1, cv2.LINE_AA)
+                box_w = min(255, out_w)
+                box_h = min(14 + len(param_lines) * 13 + 4, out_h)
+                cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (0, 0, 0), -1)
+                for idx, (text, color) in enumerate(param_lines):
+                    y_pos = 13 + idx * 13
+                    if y_pos >= out_h - 2:
+                        break
+                    cv2.putText(heatmap, text, (8, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.37, color, 1, cv2.LINE_AA)
 
             cv2.imshow(WINDOW_NAME, heatmap)
 
@@ -306,6 +377,13 @@ def main() -> int:
                 alpha = min(3.0, round(alpha + 0.1, 1))
             elif key == ord("v"):
                 alpha = max(0.1, round(alpha - 0.1, 1))
+            elif key == ord("t"):
+                temporal_enabled = not temporal_enabled
+                temp_filter.reset()
+                max_tracker.reset()
+                min_tracker.reset()
+            elif key == ord("u"):
+                sharpen_enabled = not sharpen_enabled
             elif key == ord("h"):
                 hud = not hud
             elif key == ord("m"):
@@ -316,7 +394,7 @@ def main() -> int:
                 video_writer = create_video_writer(args.outdir, out_w, out_h)
                 recording = True
                 record_start = time.time()
-            elif key == ord("t") and recording:
+            elif key == ord("o") and recording:
                 recording = False
                 elapsed_str = "00:00:00"
                 if video_writer is not None:
