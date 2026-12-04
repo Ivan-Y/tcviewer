@@ -2,22 +2,22 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
-auto-reconnect, radiometric emissivity correction, automatic marker thresholding,
-isotherm overlay, ROI measurements, scale lock, non-overlapping left HUD sidebar,
-and aspect-preserving fullscreen scaling.
+auto-reconnect, calibration offset (+/-10 C), radiometric emissivity correction,
+Celsius/Kelvin unit switching, automatic marker thresholding, isotherm overlay,
+ROI measurements, scale lock, non-overlapping left HUD sidebar, and fullscreen scaling.
 
 Strict processing pipeline:
-  1. RAW data     : 16-bit little-endian telemetry -> apparent Celsius float32 matrix
+  1. RAW data     : 16-bit little-endian telemetry -> apparent Celsius float32 matrix + cal_offset
   2. EMISSIVITY   : Radiometric correction for emissivity (0.10..1.00) & reflected temp
   3. TEMPNR       : Smooth motion-aware temporal denoising (1=OFF .. 256 frames)
   4. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + thermal delta)
-  5. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, auto-thresholded
+  5. DATA STAGE   : Temperature matrix snapshot (.npy in C), center/avg metrics, auto-thresholded
                     min/max markers (toggleable), debounced/lockable scale bounds, anchor A,
                     cursor P, delta-T, and ROI stats
   6. VISUAL STAGE : Float32 normalization + contrast + cubic upscale + scale-consistent blur,
-                    isotherm fill & contour overlay, non-overlapping left structured HUD panel,
-                    synchronized right colorbar LUT, split left/right dark status bar,
-                    and fullscreen Qt scaling
+                    isotherm fill & contour overlay, edge-safe labels (C or K), non-overlapping
+                    left structured HUD panel, synchronized right colorbar LUT, split left/right
+                    dark status bar, and aspect-preserving fullscreen Qt scaling
 """
 
 import argparse
@@ -51,6 +51,7 @@ SENSOR_H = 192
 RAW_FRAME_H = SENSOR_H * 2
 RAW_FRAME_BYTES = SENSOR_W * RAW_FRAME_H * 2
 FPS = 25.0
+KELVIN_OFFSET = 273.15
 TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
 ISOTHERM_MODES = ("off", "above", "band")
 WINDOW_NAME = "Thermal"
@@ -69,6 +70,7 @@ PHYSICAL_KEY_GROUPS = {
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н")},
     "EMISS_UP": {ord("e"), ord("E"), ord("у"), ord("У")},
     "EMISS_DOWN": {ord("q"), ord("Q"), ord("й"), ord("Й")},
+    "TOGGLE_UNITS": {ord("u"), ord("U"), ord("г"), ord("Г")},
     "ISO_MODE": {ord("i"), ord("I"), ord("ш"), ord("Ш")},
     "ISO_UP": {ord("j"), ord("J"), ord("о"), ord("О"), ord("="), ord("+")},
     "ISO_DOWN": {ord("n"), ord("N"), ord("т"), ord("Т"), ord("-"), ord("_")},
@@ -85,23 +87,25 @@ PHYSICAL_KEY_GROUPS = {
 }
 
 KEYBINDINGS_LINES = [
-    "A - Z : BLUR + / - (VISUAL ONLY)",
-    "S     : TOGGLE MIN / MAX MARKERS (AUTO THRESHOLD)",
-    "D - C : SCALE + / - (INTEGER 1X..5X)",
-    "F - V : CONTRAST + / - (VISUAL ONLY)",
-    "T - Y : TEMPNR FRAMES (1=OFF, 2..256)",
-    "E - Q : EMISSIVITY + / - (0.10..1.00)",
-    "I     : ISOTHERM MODE (OFF -> ABOVE -> BAND)",
-    "J - N : ISOTHERM TEMP + / - 0.5 C (ALSO + / -)",
-    "B     : TOGGLE 3X3 BILATERAL FILTER",
-    "K     : TOGGLE RIGHT COLORBAR PANEL",
-    "L     : LOCK / UNLOCK SCALE BOUNDS",
-    "M     : NEXT COLORMAP",
-    "H     : TOGGLE LEFT HUD PANEL",
-    "P     : SNAPSHOT PNG + TEMP MATRIX (.NPY)",
-    "R - O : START / STOP RECORD",
-    "W     : TOGGLE FULLSCREEN",
-    "ESC   : QUIT",
+    "A - Z   : BLUR + / - (VISUAL ONLY)",
+    "S       : TOGGLE MIN / MAX MARKERS (AUTO THRESHOLD)",
+    "D - C   : SCALE + / - (INTEGER 1X..5X)",
+    "F - V   : CONTRAST + / - (VISUAL ONLY)",
+    "T - Y   : TEMPNR FRAMES (1=OFF, 2..256)",
+    "E - Q   : EMISSIVITY + / - (0.10..1.00)",
+    "UP - DN : CALIBRATION OFFSET +/- 0.5 C (SHIFT: +/- 0.1 C, RANGE +/-10 C)",
+    "U       : TOGGLE UNITS (CELSIUS C / KELVIN K)",
+    "I       : ISOTHERM MODE (OFF -> ABOVE -> BAND)",
+    "J - N   : ISOTHERM TEMP + / - 0.5 (ALSO + / -)",
+    "B       : TOGGLE 3X3 BILATERAL FILTER",
+    "K       : TOGGLE RIGHT COLORBAR PANEL",
+    "L       : LOCK / UNLOCK SCALE BOUNDS",
+    "M       : NEXT COLORMAP",
+    "H       : TOGGLE LEFT HUD PANEL",
+    "P       : SNAPSHOT PNG + TEMP MATRIX (.NPY)",
+    "R - O   : START / STOP RECORD",
+    "W       : TOGGLE FULLSCREEN",
+    "ESC     : QUIT",
 ]
 
 
@@ -141,6 +145,10 @@ def match_qt_action(event: QtGui.QKeyEvent):
     key_code = int(event.key())
     if key_code in PHYSICAL_KEY_GROUPS["QUIT"]:
         return "QUIT"
+    if key_code == int(QtCore.Qt.Key_Up):
+        return "CAL_UP"
+    if key_code == int(QtCore.Qt.Key_Down):
+        return "CAL_DOWN"
 
     candidates = set()
     if 0 <= key_code <= 0x10FFFF:
@@ -176,6 +184,14 @@ def resolve_video_device(device_arg: str) -> str:
     if s.isdigit():
         return f"/dev/video{s}"
     return s
+
+
+def to_display_temp(temp_c: float, use_kelvin: bool) -> float:
+    return (float(temp_c) + KELVIN_OFFSET) if use_kelvin else float(temp_c)
+
+
+def unit_symbol(use_kelvin: bool) -> str:
+    return "K" if use_kelvin else "C"
 
 
 class CameraWorker(QtCore.QThread):
@@ -436,6 +452,10 @@ class TemporalTempFilter:
             if self.num_frames == 1:
                 self.state = None
 
+    def shift_state(self, delta_c: float):
+        if self.state is not None:
+            self.state = (self.state + np.float32(delta_c)).astype(np.float32)
+
     @property
     def alpha_static(self) -> float:
         if self.num_frames <= 1:
@@ -484,6 +504,8 @@ def parse_args() -> argparse.Namespace:
         default=2,
         help="Temporal denoise averaging frames (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     )
+    parser.add_argument("--cal-offset", type=float, default=0.0, help="Calibration temperature offset in C (-10.0..+10.0)")
+    parser.add_argument("--kelvin", action="store_true", help="Display temperatures in Kelvin instead of Celsius")
     parser.add_argument("--emissivity", type=float, default=1.0, help="Target surface emissivity (0.10..1.00)")
     parser.add_argument("--t-refl", type=float, default=25.0, help="Reflected ambient temperature in Celsius")
     parser.add_argument(
@@ -494,7 +516,7 @@ def parse_args() -> argparse.Namespace:
         help="Initial isotherm mode: off, above, or band",
     )
     parser.add_argument("--iso-temp", type=float, default=None, help="Initial isotherm temperature in Celsius")
-    parser.add_argument("--iso-band", type=float, default=1.0, help="Half-width in Celsius for band isotherm (+/- C)")
+    parser.add_argument("--iso-band", type=float, default=1.0, help="Half-width in C/K for band isotherm (+/-)")
     parser.add_argument("--no-bilateral", action="store_true", help="Start with 3x3 bilateral filter disabled")
     parser.add_argument(
         "--bilateral-temp-sigma",
@@ -521,7 +543,7 @@ def print_terminal_help():
 
 
 # ---------------------------------------------------------------------------
-# STAGE 1 & 2: RAW DATA DECODING & EMISSIVITY CORRECTION
+# STAGE 1 & 2: RAW DATA DECODING, CALIBRATION OFFSET & EMISSIVITY
 # ---------------------------------------------------------------------------
 def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
     return (raw_values / 64.0) - 273.15
@@ -544,11 +566,11 @@ def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_ref
     if eps >= 0.999:
         return apparent_c
 
-    t_app_k = np.maximum(apparent_c + 273.15, 1.0)
-    t_refl_k4 = (float(t_refl_c) + 273.15) ** 4
+    t_app_k = np.maximum(apparent_c + KELVIN_OFFSET, 1.0)
+    t_refl_k4 = (float(t_refl_c) + KELVIN_OFFSET) ** 4
     rad_obj = (np.power(t_app_k, 4) - (1.0 - eps) * t_refl_k4) / eps
     rad_obj = np.maximum(rad_obj, 1.0)
-    return (np.power(rad_obj, 0.25) - 273.15).astype(np.float32)
+    return (np.power(rad_obj, 0.25) - KELVIN_OFFSET).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -647,7 +669,7 @@ def save_snapshot(
     visual_image: np.ndarray,
     clean_image: np.ndarray = None,
 ):
-    """Saves temperature matrix (.npy) and PNG(s) with collision-safe filenames and error checking."""
+    """Saves temperature matrix (.npy, in Celsius) and PNG(s) with collision-safe filenames."""
     try:
         os.makedirs(outdir, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -799,6 +821,33 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
+def draw_label_near_point(
+    img: np.ndarray,
+    text: str,
+    px: int,
+    py: int,
+    out_w: int,
+    out_h: int,
+    scale_font: float,
+    fg_color,
+    dx: int = 12,
+    dy: int = -10,
+):
+    """Places outlined label near (px, py) and flips side when close to frame borders."""
+    (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale_font, 1)
+    if px + dx + tw < out_w - 4:
+        tx = px + dx
+    else:
+        tx = max(4, px - abs(dx) - tw)
+
+    if dy < 0:
+        ty = py + dy if (py + dy - th) > 4 else min(out_h - base - 4, py + abs(dy) + th)
+    else:
+        ty = py + dy + th if (py + dy + th + base) < out_h - 4 else max(th + 4, py - abs(dy))
+
+    draw_outlined_text(img, text, (tx, ty), scale_font, fg_color, 1)
+
+
 def render_status_bar(
     width: int,
     avg_temp: float,
@@ -808,6 +857,7 @@ def render_status_bar(
     cursor_temp,
     point_a_temp,
     delta_temp,
+    use_kelvin: bool = False,
     iso_mode: str = "off",
     iso_temp: float = None,
     iso_band: float = 1.0,
@@ -823,22 +873,27 @@ def render_status_bar(
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.44 if width >= 640 else 0.35
     thickness = 1
+    u = unit_symbol(use_kelvin)
 
-    avg_str = f"AVG:{avg_temp:.2f}C"
-    min_str = f"MIN:{min_temp:.2f}C"
-    max_str = f"MAX:{max_temp:.2f}C"
-    ctr_str = f"CTR:{center_temp:.2f}C"
-    cur_str = f"CUR:{cursor_temp:.2f}C" if cursor_temp is not None else "CUR:N/A"
-    pt_a_str = f"A:{point_a_temp:.2f}C" if point_a_temp is not None else "A:N/A"
+    avg_str = f"AVG:{to_display_temp(avg_temp, use_kelvin):.2f}{u}"
+    min_str = f"MIN:{to_display_temp(min_temp, use_kelvin):.2f}{u}"
+    max_str = f"MAX:{to_display_temp(max_temp, use_kelvin):.2f}{u}"
+    ctr_str = f"CTR:{to_display_temp(center_temp, use_kelvin):.2f}{u}"
+    cur_str = f"CUR:{to_display_temp(cursor_temp, use_kelvin):.2f}{u}" if cursor_temp is not None else "CUR:N/A"
+    pt_a_str = f"A:{to_display_temp(point_a_temp, use_kelvin):.2f}{u}" if point_a_temp is not None else "A:N/A"
     if delta_temp is not None:
         sign = "+" if delta_temp >= 0 else ""
-        dlt_str = f"dT:{sign}{delta_temp:.2f}C"
+        dlt_str = f"dT:{sign}{delta_temp:.2f}{u}"
     else:
         dlt_str = "dT:N/A"
 
     if roi_stats is not None:
         r_min, r_avg, r_max = roi_stats
-        roi_str = f"ROI:{r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C"
+        roi_str = (
+            f"ROI:{to_display_temp(r_min, use_kelvin):.1f}/"
+            f"{to_display_temp(r_avg, use_kelvin):.1f}/"
+            f"{to_display_temp(r_max, use_kelvin):.1f}{u}"
+        )
         roi_col = (255, 210, 120)
     else:
         roi_str = "ROI:N/A"
@@ -852,10 +907,11 @@ def render_status_bar(
         (cur_str, (120, 255, 120)),
     ]
     if iso_mode != "off" and iso_temp is not None:
+        iso_disp = to_display_temp(iso_temp, use_kelvin)
         if iso_mode == "above":
-            iso_str = f"ISO>={iso_temp:.1f}C({iso_pct:.1f}%)"
+            iso_str = f"ISO>={iso_disp:.1f}{u}({iso_pct:.1f}%)"
         else:
-            iso_str = f"ISO:{iso_temp:.1f}+-{iso_band:.1f}C({iso_pct:.1f}%)"
+            iso_str = f"ISO:{iso_disp:.1f}+-{iso_band:.1f}{u}({iso_pct:.1f}%)"
         left_items.append((iso_str, (120, 255, 140)))
     if alert_text:
         left_items = [(alert_text, (80, 80, 255))] + left_items
@@ -866,7 +922,7 @@ def render_status_bar(
         (roi_str, roi_col),
     ]
 
-    (_, lh), lbase = cv2.getTextSize("AVG:00.00C", font, f_scale, thickness)
+    (_, lh), lbase = cv2.getTextSize("AVG:000.00K", font, f_scale, thickness)
     bar_h = max(24, lh + lbase + 12)
     bar = np.zeros((bar_h, int(width), 3), dtype=np.uint8)
     bar[:, :] = (14, 14, 16)
@@ -876,9 +932,9 @@ def render_status_bar(
     gap = 14
     y_baseline = int((bar_h + lh - lbase) // 2) + 1
 
-    # Always reserve room for the first left item (AVG or alert) before placing right-aligned block
-    first_left_w = cv2.getTextSize(left_items[0][0], font, f_scale, thickness)[0][0]
-    min_right_x = pad_x + first_left_w + gap
+    # Always reserve space for the first left item (AVG or clipped alert)
+    first_w = min(int(width) - 2 * pad_x, cv2.getTextSize(left_items[0][0], font, f_scale, thickness)[0][0])
+    min_right_x = pad_x + first_w + gap
 
     placed_right = []
     rx_cursor = int(width) - pad_x
@@ -890,14 +946,15 @@ def render_status_bar(
         placed_right.append((x_start, txt, col))
         rx_cursor = x_start - gap
 
-    left_limit_x = (rx_cursor + gap - gap) if placed_right else (int(width) - pad_x)
-    if placed_right:
-        left_limit_x = placed_right[-1][0] - gap
+    left_limit_x = (placed_right[-1][0] - gap) if placed_right else (int(width) - pad_x)
 
     x_cursor = pad_x
-    for txt, col in left_items:
+    for idx, (txt, col) in enumerate(left_items):
         (tw, _), _ = cv2.getTextSize(txt, font, f_scale, thickness)
         if x_cursor + tw > left_limit_x:
+            if idx == 0 and alert_text:
+                # Never drop critical alert silently on narrow windows
+                cv2.putText(bar, txt, (x_cursor, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
             break
         cv2.putText(bar, txt, (x_cursor, y_baseline), font, f_scale, col, thickness, cv2.LINE_AA)
         x_cursor += tw + gap
@@ -934,6 +991,7 @@ def render_colorbar_panel(
     t_max_int: int,
     contrast: float = 1.0,
     locked: bool = False,
+    use_kelvin: bool = False,
     anchor_temp=None,
     probe_temp=None,
     iso_mode: str = "off",
@@ -942,9 +1000,9 @@ def render_colorbar_panel(
     lut_cache: ColorbarLutCache = None,
 ) -> np.ndarray:
     """
-    Renders a vertical temperature scale synchronized with contrast, colormap, and isotherm.
+    Renders a vertical temperature scale synchronized with contrast, colormap, isotherm, and units.
     """
-    left_label_w = 44
+    left_label_w = 48
     bar_x0 = left_label_w + 8
     bar_w = 18
     right_marker_w = 24
@@ -972,23 +1030,23 @@ def render_colorbar_panel(
 
     span = max(1, t_max_int - t_min_int)
 
-    def temp_to_y(val: float) -> int:
-        ratio = (float(val) - float(t_min_int)) / float(span)
+    def temp_c_to_y(val_c: float) -> int:
+        ratio = (float(val_c) - float(t_min_int)) / float(span)
         ratio = max(0.0, min(1.0, ratio))
         return int(round(y1 - ratio * bar_h))
 
     if iso_mode != "off" and iso_temp is not None:
         if iso_mode == "above":
             iy_top = y0
-            iy_bot = temp_to_y(iso_temp)
+            iy_bot = temp_c_to_y(iso_temp)
         else:
-            iy_top = temp_to_y(iso_temp + iso_band)
-            iy_bot = temp_to_y(iso_temp - iso_band)
+            iy_top = temp_c_to_y(iso_temp + iso_band)
+            iy_bot = temp_c_to_y(iso_temp - iso_band)
         iy_top = max(y0, min(y1, iy_top))
         iy_bot = max(y0, min(y1, iy_bot))
         if iy_bot >= iy_top:
             panel[iy_top : iy_bot + 1, bar_x0 + bar_w - 4 : bar_x0 + bar_w] = (70, 240, 90)
-        iy_center = temp_to_y(iso_temp)
+        iy_center = temp_c_to_y(iso_temp)
         cv2.line(panel, (bar_x0 - 2, iy_center), (bar_x0 + bar_w + 3, iy_center), (130, 255, 150), 2)
 
     border_col = (0, 180, 255) if locked else (200, 200, 200)
@@ -999,14 +1057,22 @@ def render_colorbar_panel(
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.42
-
     min_px_gap = 14
     last_drawn_y = None
-    for deg in range(t_max_int, t_min_int - 1, -1):
-        ty = temp_to_y(float(deg))
+
+    if use_kelvin:
+        deg_max = int(math.floor(float(t_max_int) + KELVIN_OFFSET))
+        deg_min = int(math.ceil(float(t_min_int) + KELVIN_OFFSET))
+        tick_pairs = [(deg_k, float(deg_k) - KELVIN_OFFSET) for deg_k in range(deg_max, deg_min - 1, -1)]
+    else:
+        tick_pairs = [(deg_c, float(deg_c)) for deg_c in range(t_max_int, t_min_int - 1, -1)]
+
+    for idx_tick, (deg_lbl, deg_c) in enumerate(tick_pairs):
+        ty = temp_c_to_y(deg_c)
         cv2.line(panel, (bar_x0 - 4, ty), (bar_x0, ty), (210, 210, 210), 1)
-        if last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap or deg in (t_max_int, t_min_int):
-            lbl = f"{deg}"
+        is_edge = idx_tick == 0 or idx_tick == (len(tick_pairs) - 1)
+        if last_drawn_y is None or abs(ty - last_drawn_y) >= min_px_gap or is_edge:
+            lbl = f"{deg_lbl}"
             (tw, th), base = cv2.getTextSize(lbl, font, f_scale, 1)
             tx = max(3, bar_x0 - 7 - tw)
             ty_text = max(th + 4, min(int(height) - base - 4, ty + th // 2))
@@ -1014,14 +1080,14 @@ def render_colorbar_panel(
             last_drawn_y = ty
 
     if anchor_temp is not None:
-        ay = temp_to_y(anchor_temp)
+        ay = temp_c_to_y(anchor_temp)
         cv2.line(panel, (bar_x0 - 2, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
         (_, th), base = cv2.getTextSize("A", font, 0.42, 1)
         ay_txt = max(th + 4, min(int(height) - base - 4, ay + th // 2))
         cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay_txt), font, 0.42, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
-        py = temp_to_y(probe_temp)
+        py = temp_c_to_y(probe_temp)
         cv2.line(panel, (bar_x0 - 2, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
         (_, th), base = cv2.getTextSize("P", font, 0.42, 1)
         py_txt = max(th + 4, min(int(height) - base - 4, py + th // 2))
@@ -1046,23 +1112,23 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
         hdr_scale = 0.35
         pad_x, pad_y = 10, 8
         col_gap, key_gap = 8, 12
-        row_pad, hdr_pad = 7, 6
+        row_pad, hdr_pad, sep_gap = 7, 5, 4
     elif out_w >= 480:
         font_scale = 0.32
         hdr_scale = 0.28
-        pad_x, pad_y = 8, 6
+        pad_x, pad_y = 8, 4
         col_gap, key_gap = 6, 10
-        row_pad, hdr_pad = 5, 4
+        row_pad, hdr_pad, sep_gap = 3, 2, 3
     else:
         font_scale = 0.24
         hdr_scale = 0.24
-        pad_x, pad_y = 5, 4
+        pad_x, pad_y = 5, 3
         col_gap, key_gap = 4, 6
-        row_pad, hdr_pad = 3, 3
+        row_pad, hdr_pad, sep_gap = 2, 2, 2
 
     # Fixed worst-case templates keep panel width strictly invariant across frames
-    (lbl_tmpl_w, _), _ = cv2.getTextSize("EMISSIVITY", font, font_scale, thickness)
-    (val_tmpl_w, _), _ = cv2.getTextSize(">=100.0C (100.0%)", font, font_scale, thickness)
+    (lbl_tmpl_w, _), _ = cv2.getTextSize("CALIBRATION", font, font_scale, thickness)
+    (val_tmpl_w, _), _ = cv2.getTextSize(">=500.0K (100.0%)", font, font_scale, thickness)
     (key_tmpl_w, _), _ = cv2.getTextSize("I/J-N", font, font_scale, thickness)
     (wide_hint_w, _), _ = cv2.getTextSize("SHFT+LMB/SHFT+RMB", font, font_scale, thickness)
 
@@ -1088,8 +1154,8 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
             max_descent = max(max_descent, lb, vb, kb)
 
     (_, hdr_h), hdr_base = cv2.getTextSize("METROLOGY", font, hdr_scale, thickness)
-    line_h = max(9, max_ascent + max_descent + row_pad)
-    hdr_line_h = max(10, hdr_h + hdr_base + hdr_pad)
+    line_h = max(8, max_ascent + max_descent + row_pad)
+    hdr_line_h = max(9, hdr_h + hdr_base + hdr_pad)
 
     right_block_w = max(max_val_w + key_gap + max_key_w, max_valueless_key_w)
     panel_w = pad_x * 2 + max_lbl_w + col_gap + right_block_w
@@ -1109,7 +1175,7 @@ def render_hud_panel(height: int, out_w: int, sections) -> np.ndarray:
                 if sep_y >= int(height) - 4:
                     break
                 cv2.line(panel, (pad_x, sep_y), (panel_w - pad_x, sep_y), (46, 46, 54), 1)
-                y_cursor += 5
+                y_cursor += sep_gap
             hdr_y = y_cursor + hdr_h + 1
             if hdr_y + hdr_base + 2 >= int(height):
                 break
@@ -1237,8 +1303,8 @@ class DarkCanvasWidget(QtWidgets.QWidget):
     def mousePressEvent(self, event: QtGui.QMouseEvent):
         if event.button() == QtCore.Qt.LeftButton:
             if event.modifiers() & QtCore.Qt.ShiftModifier:
-                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=True)
-                if mapped is not None:
+                mapped = self._map_to_source(int(event.x()), int(event.y()), clamp=False)
+                if mapped is not None and mapped[0] >= 0:
                     self._dragging_roi = True
                     self.roi_drag_started.emit(mapped[0], mapped[1])
             else:
@@ -1290,6 +1356,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.markers_enabled = not args.no_markers
         self.auto_threshold = None
         self.temp_frames = nearest_temporal_preset(args.temp_frames)
+        self.cal_offset = max(-10.0, min(10.0, round(float(args.cal_offset), 1)))
+        self.use_kelvin = bool(args.kelvin)
         self.emissivity = max(0.10, min(1.00, round(float(args.emissivity), 2)))
         self.t_refl = float(args.t_refl)
         self.iso_mode = args.iso_mode if args.iso_mode in ISOTHERM_MODES else "off"
@@ -1421,6 +1489,12 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         return cx // self.scale, cy // self.scale
 
     def _on_roi_drag_start(self, x: int, y: int):
+        hx = int(x) - self.last_hud_w
+        hy = int(y)
+        out_w = SENSOR_W * self.scale
+        out_h = SENSOR_H * self.scale
+        if not (0 <= hx < out_w and 0 <= hy < out_h):
+            return
         sx, sy = self._display_to_sensor_clamped(x, y)
         self._roi_drag_start = (sx, sy)
         self._roi_drag_cur = (sx, sy)
@@ -1495,6 +1569,18 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.scale = clamped
             self._needs_recenter = True
 
+    def _adjust_calibration(self, delta_step: float):
+        new_cal = max(-10.0, min(10.0, round(self.cal_offset + delta_step, 1)))
+        actual_delta = new_cal - self.cal_offset
+        if abs(actual_delta) > 1e-6:
+            self.cal_offset = new_cal
+            self.temp_filter.shift_state(actual_delta)
+            if self.iso_temp is not None:
+                self.iso_temp = round(self.iso_temp + actual_delta, 1)
+            self.max_tracker.reset()
+            self.min_tracker.reset()
+            self.scale_bounds.reset()
+
     def toggle_fullscreen(self):
         self.fullscreen = not self.fullscreen
         if self.fullscreen:
@@ -1543,14 +1629,24 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.temp_filter.set_frames(self.temp_frames)
         elif action == "EMISS_UP":
             self.emissivity = min(1.00, round(self.emissivity + 0.01, 2))
+            self.temp_filter.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
         elif action == "EMISS_DOWN":
             self.emissivity = max(0.10, round(self.emissivity - 0.01, 2))
+            self.temp_filter.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
+        elif action == "CAL_UP":
+            step = 0.1 if (event.modifiers() & QtCore.Qt.ShiftModifier) else 0.5
+            self._adjust_calibration(+step)
+        elif action == "CAL_DOWN":
+            step = 0.1 if (event.modifiers() & QtCore.Qt.ShiftModifier) else 0.5
+            self._adjust_calibration(-step)
+        elif action == "TOGGLE_UNITS":
+            self.use_kelvin = not self.use_kelvin
         elif action == "ISO_MODE":
             next_idx = (ISOTHERM_MODES.index(self.iso_mode) + 1) % len(ISOTHERM_MODES)
             self.iso_mode = ISOTHERM_MODES[next_idx]
@@ -1616,8 +1712,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         iso_pct: float,
         cmap_name: str,
     ):
+        u = unit_symbol(self.use_kelvin)
+
         if self.markers_enabled:
-            markers_val = f"ON (AUTO {auto_thr:.1f}C)"
+            markers_val = f"ON (AUTO {auto_thr:.1f}{u})"
             markers_col = (80, 255, 160)
         else:
             markers_val = "OFF"
@@ -1627,10 +1725,12 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             iso_val = "OFF"
             iso_col = (165, 165, 175)
         elif self.iso_mode == "above":
-            iso_val = f">={self.iso_temp:.1f}C ({iso_pct:.1f}%)"
+            iso_disp = to_display_temp(self.iso_temp, self.use_kelvin)
+            iso_val = f">={iso_disp:.1f}{u} ({iso_pct:.1f}%)"
             iso_col = (120, 255, 140)
         else:
-            iso_val = f"{self.iso_temp:.1f}+-{self.iso_band:.1f}C ({iso_pct:.1f}%)"
+            iso_disp = to_display_temp(self.iso_temp, self.use_kelvin)
+            iso_val = f"{iso_disp:.1f}+-{self.iso_band:.1f}{u} ({iso_pct:.1f}%)"
             iso_col = (120, 255, 140)
 
         if self.temp_frames <= 1:
@@ -1640,6 +1740,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             tempnr_val = f"{self.temp_frames}F ({self.temp_frames / FPS:.2f}S)"
             tempnr_col = (80, 255, 160)
 
+        cal_col = (80, 255, 160) if abs(self.cal_offset) > 1e-6 else (0, 255, 255)
+        units_val = "KELVIN (K)" if self.use_kelvin else "CELSIUS (C)"
+        units_col = (80, 255, 160) if self.use_kelvin else (0, 255, 255)
+
         return [
             (
                 "METROLOGY",
@@ -1647,6 +1751,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     ("ANCHOR A", "", "LMB/RMB", (165, 165, 175)),
                     ("ROI BOX", "", "SHFT+LMB/SHFT+RMB", (165, 165, 175)),
                     ("EMISSIVITY", f"{self.emissivity:.2f}", "E-Q", (80, 255, 160) if self.emissivity < 0.999 else (0, 255, 255)),
+                    ("CALIBRATION", f"{self.cal_offset:+.1f} {u}", "UP-DN", cal_col),
+                    ("UNITS", units_val, "U", units_col),
                 ],
             ),
             (
@@ -1693,12 +1799,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             return
 
         self.scale = max(1, min(5, int(self.scale)))
+        u = unit_symbol(self.use_kelvin)
 
         # ===============================================================
-        # 1. RAW DATA
+        # 1. RAW DATA + CALIBRATION OFFSET
         # ===============================================================
         _, thdata = np.array_split(frame, 2)
         raw_temp_frame = parse_raw_temp_frame(thdata)
+        if abs(self.cal_offset) > 1e-6:
+            raw_temp_frame = raw_temp_frame + np.float32(self.cal_offset)
 
         # ===============================================================
         # 2. EMISSIVITY COMPENSATION
@@ -1789,25 +1898,28 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (255, 255, 255), 2)
         cv2.line(heatmap, (cx, cy - 20), (cx, cy + 20), (0, 0, 0), 1)
         cv2.line(heatmap, (cx - 20, cy), (cx + 20, cy), (0, 0, 0), 1)
-        draw_outlined_text(heatmap, f"{center_temp:.2f} C", (cx + 12, cy - 12), label_font, (0, 255, 255), 1)
+        ctr_disp = to_display_temp(center_temp, self.use_kelvin)
+        draw_label_near_point(heatmap, f"{ctr_disp:.2f} {u}", cx, cy, out_w, out_h, label_font, (0, 255, 255), dx=12, dy=-12)
 
         half_px = self.scale // 2
 
-        # Stabilized floating max / min markers (when toggled ON and above auto-threshold)
+        # Stabilized floating max / min markers (edge-safe labels)
         if self.markers_enabled:
             if max_state is not None:
                 scol, srow, smax_c = max_state
                 mx, my = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
-                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
+                smax_disp = to_display_temp(smax_c, self.use_kelvin)
+                draw_label_near_point(heatmap, f"{smax_disp:.1f} {u}", mx, my, out_w, out_h, label_font, (0, 255, 255), dx=12, dy=4)
 
             if min_state is not None:
                 scol, srow, smin_c = min_state
                 lx, ly = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
                 cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
                 cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
-                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
+                smin_disp = to_display_temp(smin_c, self.use_kelvin)
+                draw_label_near_point(heatmap, f"{smin_disp:.1f} {u}", lx, ly, out_w, out_h, label_font, (0, 255, 255), dx=12, dy=4)
 
         # ROI rectangle overlay (live drag or committed)
         active_roi = self.roi_sensor_rect
@@ -1824,37 +1936,39 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             cv2.rectangle(heatmap, (px0, py0), (px1, py1), (255, 210, 120), 1)
             if roi_stats is not None and self._roi_drag_start is None:
                 r_min, r_avg, r_max = roi_stats
-                roi_lbl = f"ROI {r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C"
+                roi_lbl = (
+                    f"ROI {to_display_temp(r_min, self.use_kelvin):.1f}/"
+                    f"{to_display_temp(r_avg, self.use_kelvin):.1f}/"
+                    f"{to_display_temp(r_max, self.use_kelvin):.1f}{u}"
+                )
                 lbl_y = py0 - 8 if py0 > 24 else min(out_h - 6, py1 + 16)
-                draw_outlined_text(heatmap, roi_lbl, (px0, lbl_y), label_font * 0.85, (255, 210, 120), 1)
+                lbl_w = cv2.getTextSize(roi_lbl, cv2.FONT_HERSHEY_SIMPLEX, label_font * 0.85, 1)[0][0]
+                lbl_x = min(px0, max(4, out_w - lbl_w - 6))
+                draw_outlined_text(heatmap, roi_lbl, (lbl_x, lbl_y), label_font * 0.85, (255, 210, 120), 1)
 
-        # Pinned anchor point A
+        # Pinned anchor point A (edge-safe label)
         if self.anchor_sensor_pt is not None and anchor_temp is not None:
             asx, asy = self.anchor_sensor_pt
             ax = int(asx) * self.scale + half_px
             ay = int(asy) * self.scale + half_px
             cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
             cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
-            draw_outlined_text(
-                heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1
-            )
+            a_disp = to_display_temp(anchor_temp, self.use_kelvin)
+            draw_label_near_point(heatmap, f"A: {a_disp:.2f} {u}", ax, ay, out_w, out_h, label_font * 0.92, (0, 220, 255), dx=12, dy=8)
 
         # Cursor probe P and Delta-T line (in heatmap coordinates)
         if hover_hm_pos is not None and probe_temp is not None:
             hx, hy = hover_hm_pos
-            probe_label = f"P: {probe_temp:.2f} C"
+            p_disp = to_display_temp(probe_temp, self.use_kelvin)
+            probe_label = f"P: {p_disp:.2f} {u}"
             if delta_temp is not None and self.anchor_sensor_pt is not None:
                 sign = "+" if delta_temp >= 0 else ""
-                probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
+                probe_label = f"P: {p_disp:.2f} {u} (dT {sign}{delta_temp:.2f})"
                 ax = int(self.anchor_sensor_pt[0]) * self.scale + half_px
                 ay = int(self.anchor_sensor_pt[1]) * self.scale + half_px
                 cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
 
-            p_font = label_font * 0.95
-            (tw, th), base = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
-            tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
-            ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - base - 4, hy + th + 12)
-            draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
+            draw_label_near_point(heatmap, probe_label, hx, hy, out_w, out_h, label_font * 0.95, (120, 255, 120), dx=14, dy=-10)
 
         if self.recording and self.video_writer is not None:
             elapsed_sec = max(0.0, time.time() - self.record_start)
@@ -1883,6 +1997,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 t_max_int=scale_max_int,
                 contrast=self.alpha,
                 locked=self.scale_bounds.locked,
+                use_kelvin=self.use_kelvin,
                 anchor_temp=anchor_temp,
                 probe_temp=probe_temp,
                 iso_mode=self.iso_mode,
@@ -1894,15 +2009,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         main_scene = np.hstack(main_parts) if len(main_parts) > 1 else heatmap
 
-        if self.markers_enabled and min_state is not None:
-            disp_min = float(min_state[2])
-        else:
-            disp_min = float(frame_min_c)
-
-        if self.markers_enabled and max_state is not None:
-            disp_max = float(max_state[2])
-        else:
-            disp_max = float(frame_max_c)
+        disp_min = float(min_state[2]) if min_state is not None else round(frame_min_c, 1)
+        disp_max = float(max_state[2]) if max_state is not None else round(frame_max_c, 1)
 
         status_bar = render_status_bar(
             width=main_scene.shape[1],
@@ -1913,6 +2021,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             cursor_temp=probe_temp,
             point_a_temp=anchor_temp,
             delta_temp=delta_temp,
+            use_kelvin=self.use_kelvin,
             iso_mode=self.iso_mode,
             iso_temp=self.iso_temp,
             iso_band=self.iso_band,
