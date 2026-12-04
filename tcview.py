@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
-Includes temporal denoising, optional unsharp sharpening, stabilized min/max markers,
-cursor temperature readout, terminal keybind help, and on-screen HUD keybinds.
+Includes temporal denoising, unsharp sharpening, stabilized min/max markers,
+cursor temperature readout, single-column HUD with right-aligned hotkey hints.
 """
 
 import argparse
@@ -89,7 +89,7 @@ class ExtremumTracker:
 class TemporalTempFilter:
     """Motion-aware temporal filter across consecutive temperature frames."""
 
-    def __init__(self, alpha_static: float = 0.25, alpha_fast: float = 0.75, delta_thresh: float = 1.2):
+    def __init__(self, alpha_static: float = 0.15, alpha_fast: float = 0.85, delta_thresh: float = 2.5):
         self.alpha_static = float(alpha_static)
         self.alpha_fast = float(alpha_fast)
         self.delta_thresh = float(delta_thresh)
@@ -105,6 +105,30 @@ class TemporalTempFilter:
         weights = np.where(diff > self.delta_thresh, self.alpha_fast, self.alpha_static).astype(np.float32)
         self.state = (1.0 - weights) * self.state + weights * cur
         return self.state
+
+    def reset(self):
+        self.state = None
+
+
+class TemporalImageFilter:
+    """Motion-aware temporal filter on BGR frames so toggle 't' is visibly clear."""
+
+    def __init__(self, alpha_static: float = 0.20, alpha_fast: float = 0.85, delta_thresh: float = 18.0):
+        self.alpha_static = float(alpha_static)
+        self.alpha_fast = float(alpha_fast)
+        self.delta_thresh = float(delta_thresh)
+        self.state = None
+
+    def update(self, bgr_frame: np.ndarray) -> np.ndarray:
+        cur = bgr_frame.astype(np.float32, copy=False)
+        if self.state is None or self.state.shape != cur.shape:
+            self.state = cur.copy()
+            return bgr_frame
+
+        diff = np.max(np.abs(cur - self.state), axis=2, keepdims=True)
+        weights = np.where(diff > self.delta_thresh, self.alpha_fast, self.alpha_static).astype(np.float32)
+        self.state = (1.0 - weights) * self.state + weights * cur
+        return np.clip(self.state, 0, 255).astype(np.uint8)
 
     def reset(self):
         self.state = None
@@ -128,7 +152,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument("--no-temporal", action="store_true", help="Start with temporal frame denoising disabled")
-    parser.add_argument("--sharpen", action="store_true", help="Start with light unsharp sharpening enabled")
+    parser.add_argument("--sharpen", action="store_true", help="Start with unsharp sharpening enabled")
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
@@ -175,7 +199,7 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     return center_temp, avg_temp, max_state, min_state
 
 
-def apply_unsharp_mask(img: np.ndarray, amount: float = 0.45, radius: int = 1) -> np.ndarray:
+def apply_unsharp_mask(img: np.ndarray, amount: float = 1.1, radius: int = 2) -> np.ndarray:
     ksize = radius * 2 + 1
     blurred = cv2.GaussianBlur(img, (ksize, ksize), 0)
     return cv2.addWeighted(img, 1.0 + amount, blurred, -amount, 0)
@@ -211,6 +235,51 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
+def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
+    """
+    Draws parameters strictly in one column with parameter text on the left
+    and hotkey hints aligned to the right edge of the panel.
+    """
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.38
+    thickness = 1
+    line_h = 15
+    pad_x = 8
+    pad_y = 6
+    gap_w = 18
+
+    max_left_w = 0
+    max_right_w = 0
+    for left_txt, right_txt, _ in rows:
+        (lw, _), _ = cv2.getTextSize(left_txt, font, font_scale, thickness)
+        (rw, _), _ = cv2.getTextSize(right_txt, font, font_scale, thickness)
+        if lw > max_left_w:
+            max_left_w = lw
+        if rw > max_right_w:
+            max_right_w = rw
+
+    desired_box_w = pad_x * 2 + max_left_w + gap_w + max_right_w
+    desired_box_h = pad_y * 2 + len(rows) * line_h
+
+    box_w = min(desired_box_w, out_w)
+    box_h = min(desired_box_h, out_h)
+
+    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (0, 0, 0), -1)
+    cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (70, 70, 70), 1)
+
+    right_edge_x = box_w - pad_x
+    for idx, (left_txt, right_txt, color) in enumerate(rows):
+        y_pos = pad_y + (idx + 1) * line_h - 3
+        if y_pos >= box_h - 2:
+            break
+        cv2.putText(heatmap, left_txt, (pad_x, y_pos), font, font_scale, color, thickness, cv2.LINE_AA)
+        if right_txt:
+            (rw, _), _ = cv2.getTextSize(right_txt, font, font_scale, thickness)
+            rx = max(pad_x + max_left_w + 6, right_edge_x - rw)
+            if rx + rw <= box_w - 2:
+                cv2.putText(heatmap, right_txt, (rx, y_pos), font, font_scale, (170, 210, 255), thickness, cv2.LINE_AA)
+
+
 def main() -> int:
     args = parse_args()
     print_terminal_help()
@@ -235,7 +304,8 @@ def main() -> int:
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
-    temp_filter = TemporalTempFilter(alpha_static=0.25, alpha_fast=0.75, delta_thresh=1.2)
+    temp_filter = TemporalTempFilter(alpha_static=0.15, alpha_fast=0.85, delta_thresh=2.5)
+    img_filter = TemporalImageFilter(alpha_static=0.20, alpha_fast=0.85, delta_thresh=18.0)
 
     def on_mouse(event, x, y, flags, param):
         nonlocal hover_pos
@@ -273,6 +343,8 @@ def main() -> int:
             out_h = SENSOR_H * scale
 
             bgr = cv2.cvtColor(imdata, cv2.COLOR_YUV2BGR_YUYV)
+            if temporal_enabled:
+                bgr = img_filter.update(bgr)
             if abs(alpha - 1.0) > 1e-6:
                 bgr = cv2.convertScaleAbs(bgr, alpha=alpha)
 
@@ -281,7 +353,7 @@ def main() -> int:
                 ksize = blur_level * 2 + 1
                 bgr_scaled = cv2.blur(bgr_scaled, (ksize, ksize))
             if sharpen_enabled:
-                bgr_scaled = apply_unsharp_mask(bgr_scaled, amount=0.45, radius=1)
+                bgr_scaled = apply_unsharp_mask(bgr_scaled, amount=1.1, radius=2)
 
             heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
 
@@ -317,31 +389,24 @@ def main() -> int:
                 if 0 <= hx < out_w and 0 <= hy < out_h:
                     draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 12, hy - 8), 0.42, (120, 255, 120), 1)
 
-            # HUD parameters + compact keybind help inside parameters box
+            # Single-column HUD with right-aligned hotkeys
             if hud:
-                param_lines = [
-                    (f"Avg Temp: {avg_temp:.2f} C", (0, 255, 255)),
-                    (f"Threshold: {threshold:.1f} C", (0, 255, 255)),
-                    (f"Colormap: {cmap_name}", (0, 255, 255)),
-                    (f"Blur: {blur_level} | Sharp: {'ON' if sharpen_enabled else 'OFF'}", (0, 255, 255)),
-                    (f"TempNR: {'ON' if temporal_enabled else 'OFF'} | Scale: {scale}x", (0, 255, 255)),
-                    (f"Contrast: {alpha:.1f}", (0, 255, 255)),
-                    (f"Snapshot: {last_snap_str}", (0, 255, 255)),
-                    (f"Recording: {elapsed_str}", (40, 40, 255) if recording else (200, 200, 200)),
-                    ("--- Keys ---", (160, 220, 255)),
-                    ("a/z Blur | s/x Thresh | d/c Scale", (210, 210, 210)),
-                    ("f/v Contr | t TempNR | u Sharp", (210, 210, 210)),
-                    ("m Pal | h HUD | p Snap | r/o Rec", (210, 210, 210)),
-                    ("w Fullscr | Esc Quit", (210, 210, 210)),
+                rows = [
+                    (f"Avg Temp: {avg_temp:.2f} C", "", (0, 255, 255)),
+                    (f"Threshold: {threshold:.1f} C", "s/x", (0, 255, 255)),
+                    (f"Colormap: {cmap_name}", "m", (0, 255, 255)),
+                    (f"Blur: {blur_level}", "a/z", (0, 255, 255)),
+                    (f"Scale: {scale}x", "d/c", (0, 255, 255)),
+                    (f"Contrast: {alpha:.1f}", "f/v", (0, 255, 255)),
+                    (f"TempNR: {'ON' if temporal_enabled else 'OFF'}", "t", (80, 255, 160) if temporal_enabled else (0, 255, 255)),
+                    (f"Sharp: {'ON' if sharpen_enabled else 'OFF'}", "u", (80, 255, 160) if sharpen_enabled else (0, 255, 255)),
+                    (f"Snapshot: {last_snap_str}", "p", (0, 255, 255)),
+                    (f"Recording: {elapsed_str}", "r/o", (40, 40, 255) if recording else (200, 200, 200)),
+                    (f"Fullscreen: {'ON' if fullscreen else 'OFF'}", "w", (0, 255, 255)),
+                    ("HUD: ON", "h", (0, 255, 255)),
+                    ("Quit", "Esc", (0, 255, 255)),
                 ]
-                box_w = min(255, out_w)
-                box_h = min(14 + len(param_lines) * 13 + 4, out_h)
-                cv2.rectangle(heatmap, (0, 0), (box_w, box_h), (0, 0, 0), -1)
-                for idx, (text, color) in enumerate(param_lines):
-                    y_pos = 13 + idx * 13
-                    if y_pos >= out_h - 2:
-                        break
-                    cv2.putText(heatmap, text, (8, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.37, color, 1, cv2.LINE_AA)
+                draw_single_column_hud(heatmap, rows, out_w, out_h)
 
             cv2.imshow(WINDOW_NAME, heatmap)
 
@@ -380,6 +445,7 @@ def main() -> int:
             elif key == ord("t"):
                 temporal_enabled = not temporal_enabled
                 temp_filter.reset()
+                img_filter.reset()
                 max_tracker.reset()
                 min_tracker.reset()
             elif key == ord("u"):
