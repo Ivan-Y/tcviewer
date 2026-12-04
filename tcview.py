@@ -1165,27 +1165,33 @@ def save_snapshot(
     export_csv: bool = True,
     metadata: dict = None,
 ):
-    """Saves temperature matrix (.npy, optional .csv, optional .json metadata) and PNG(s)."""
+    """
+    Saves a snapshot session into its own folder named 'Snapshot_YYYY_MM_DD_hhmmss'
+    inside `outdir`. Contains the temperature matrix (.npy, optional .csv,
+    optional .json metadata) and PNG(s).
+    """
     try:
         os.makedirs(outdir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
+        stamp_folder = time.strftime("%Y_%m_%d_%H%M%S")
+        stamp_file = time.strftime("%Y%m%d-%H%M%S")
         suffix = ""
         idx = 0
+
+        # Create unique subfolder Snapshot_YYYY_MM_DD_hhmmss
         while True:
-            npy_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.npy")
-            png_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.png")
-            csv_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.csv")
-            meta_path = os.path.join(outdir, f"TC001_{stamp}{suffix}.json")
-            conflicts = (
-                os.path.exists(npy_path)
-                or os.path.exists(png_path)
-                or (export_csv and os.path.exists(csv_path))
-                or (metadata is not None and os.path.exists(meta_path))
-            )
-            if not conflicts:
+            folder_name = f"Snapshot_{stamp_folder}{suffix}"
+            target_dir = os.path.join(outdir, folder_name)
+            if not os.path.exists(target_dir):
+                os.makedirs(target_dir, exist_ok=True)
                 break
             idx += 1
             suffix = f"_{idx:02d}"
+
+        file_prefix = f"TC001_{stamp_file}{suffix}"
+        npy_path = os.path.join(target_dir, f"{file_prefix}.npy")
+        png_path = os.path.join(target_dir, f"{file_prefix}.png")
+        csv_path = os.path.join(target_dir, f"{file_prefix}.csv")
+        meta_path = os.path.join(target_dir, f"{file_prefix}.json")
 
         np.save(npy_path, temp_matrix.astype(np.float32))
         if export_csv:
@@ -1196,8 +1202,9 @@ def save_snapshot(
         if not cv2.imwrite(png_path, visual_image):
             return False, "WRITE ERR"
         if clean_image is not None:
-            clean_path = os.path.join(outdir, f"TC001_{stamp}{suffix}_clean.png")
+            clean_path = os.path.join(target_dir, f"{file_prefix}_clean.png")
             cv2.imwrite(clean_path, clean_image)
+
         return True, time.strftime("%H:%M:%S")
     except Exception:
         return False, "SAVE ERR"
