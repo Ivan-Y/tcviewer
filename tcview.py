@@ -352,12 +352,20 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
-def render_colorbar_panel(height: int, colormap_idx: int, t_min: float, t_max: float, anchor_temp=None, probe_temp=None) -> np.ndarray:
+def render_colorbar_panel(
+    height: int,
+    colormap_idx: int,
+    t_min: float,
+    t_max: float,
+    anchor_temp=None,
+    probe_temp=None,
+    probe_bgr=None,
+) -> np.ndarray:
     """
-    Renders a vertical temperature scale (Colorbar) with min/max labels and
-    optional tick markers for fixed point A and cursor probe P.
+    Renders a vertical temperature scale (Colorbar) with robust min/max labels and
+    tick markers for fixed point A and cursor probe P.
     """
-    panel_w = 88
+    panel_w = 96
     bar_x0 = 10
     bar_w = 18
     top_pad = 24
@@ -368,7 +376,6 @@ def render_colorbar_panel(height: int, colormap_idx: int, t_min: float, t_max: f
     panel[:, :] = (16, 16, 16)
     cv2.rectangle(panel, (0, 0), (panel_w - 1, height - 1), (65, 65, 65), 1)
 
-    # Vertical gradient from top (255 = hot) to bottom (0 = cold)
     grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
     grad_bgr = np.repeat(grad, bar_w, axis=1)
     bar_colored, _ = apply_palette(grad_bgr, colormap_idx)
@@ -378,7 +385,7 @@ def render_colorbar_panel(height: int, colormap_idx: int, t_min: float, t_max: f
     panel[y0:y1, bar_x0 : bar_x0 + bar_w] = bar_colored
     cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), (200, 200, 200), 1)
 
-    span = max(1e-3, float(t_max - t_min))
+    span = max(0.2, float(t_max - t_min))
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.40
 
@@ -397,8 +404,13 @@ def render_colorbar_panel(height: int, colormap_idx: int, t_min: float, t_max: f
 
     if probe_temp is not None:
         py = temp_to_y(probe_temp)
-        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (120, 255, 120), 1)
+        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 1)
         cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
+        if probe_bgr is not None:
+            swatch_x0 = bar_x0 + bar_w + 20
+            swatch_y0 = max(2, min(height - 14, py - 5))
+            cv2.rectangle(panel, (swatch_x0, swatch_y0), (swatch_x0 + 10, swatch_y0 + 10), probe_bgr, -1)
+            cv2.rectangle(panel, (swatch_x0, swatch_y0), (swatch_x0 + 10, swatch_y0 + 10), (220, 220, 220), 1)
 
     return panel
 
@@ -473,7 +485,7 @@ def main() -> int:
     last_snap_str = "NONE"
 
     hover_pos = None
-    anchor_sensor_pt = None  # (sx, sy) in 256x192 sensor coordinates
+    anchor_sensor_pt = None
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
@@ -500,7 +512,6 @@ def main() -> int:
         print(f"Error: cannot open /dev/video{args.device}")
         return 1
 
-    # Keep raw YUYV stream intact so telemetry bytes are not corrupted
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_GUI_NORMAL)
@@ -526,8 +537,12 @@ def main() -> int:
                 active_temp_frame, max_tracker, min_tracker, threshold
             )
 
-            frame_min_c = float(np.min(active_temp_frame))
-            frame_max_c = float(np.max(active_temp_frame))
+            # Robust percentile range avoids single-pixel spikes compressing the colorbar
+            scale_min_c = float(np.percentile(active_temp_frame, 2))
+            scale_max_c = float(np.percentile(active_temp_frame, 98))
+            if scale_max_c - scale_min_c < 0.5:
+                scale_min_c = float(np.min(active_temp_frame))
+                scale_max_c = float(np.max(active_temp_frame))
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
@@ -583,6 +598,7 @@ def main() -> int:
 
             # Cursor probe readout and Delta-T (cursor minus anchor A)
             probe_temp = None
+            probe_bgr = None
             delta_str = "N/A"
             if hover_pos is not None:
                 hx, hy = hover_pos
@@ -590,6 +606,7 @@ def main() -> int:
                     sx = max(0, min(SENSOR_W - 1, hx // scale))
                     sy = max(0, min(SENSOR_H - 1, hy // scale))
                     probe_temp = float(active_temp_frame[sy, sx])
+                    probe_bgr = tuple(int(v) for v in heatmap[hy, hx])
                     probe_label = f"P: {probe_temp:.2f} C"
                     if anchor_temp is not None:
                         dt = probe_temp - anchor_temp
@@ -602,7 +619,6 @@ def main() -> int:
                             cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
                     draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
-            # Single-column HUD with right-aligned 'X - Y' hotkeys in uppercase
             if hud:
                 if temp_frames <= 1:
                     tempnr_label = "TEMPNR: OFF (1F)"
@@ -645,10 +661,11 @@ def main() -> int:
                 bar_panel = render_colorbar_panel(
                     out_h,
                     colormap_idx=colormap_idx,
-                    t_min=frame_min_c,
-                    t_max=frame_max_c,
+                    t_min=scale_min_c,
+                    t_max=scale_max_c,
                     anchor_temp=anchor_temp,
                     probe_temp=probe_temp,
+                    probe_bgr=probe_bgr,
                 )
                 display_img = np.hstack([heatmap, bar_panel])
             else:
