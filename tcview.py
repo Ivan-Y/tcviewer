@@ -362,8 +362,8 @@ def render_colorbar_panel(
     probe_bgr=None,
 ) -> np.ndarray:
     """
-    Renders a vertical temperature scale (Colorbar) with robust min/max labels and
-    tick markers for fixed point A and cursor probe P.
+    Renders a vertical temperature scale (Colorbar) with min/max labels and
+    aligns the cursor tick line and 'P' marker to the actual BGR color under the cursor.
     """
     panel_w = 96
     bar_x0 = 10
@@ -403,8 +403,16 @@ def render_colorbar_panel(
         cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
 
     if probe_temp is not None:
-        py = temp_to_y(probe_temp)
-        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 1)
+        if probe_bgr is not None:
+            # Match cursor color to the closest position along the colorbar gradient
+            bar_col = bar_colored[:, bar_w // 2, :].astype(np.float32)
+            target = np.asarray(probe_bgr, dtype=np.float32)
+            best_idx = int(np.argmin(np.linalg.norm(bar_col - target, axis=1)))
+            py = y0 + best_idx
+        else:
+            py = temp_to_y(probe_temp)
+
+        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (255, 255, 255), 2)
         cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
         if probe_bgr is not None:
             swatch_x0 = bar_x0 + bar_w + 20
@@ -537,7 +545,6 @@ def main() -> int:
                 active_temp_frame, max_tracker, min_tracker, threshold
             )
 
-            # Robust percentile range avoids single-pixel spikes compressing the colorbar
             scale_min_c = float(np.percentile(active_temp_frame, 2))
             scale_max_c = float(np.percentile(active_temp_frame, 98))
             if scale_max_c - scale_min_c < 0.5:
@@ -561,6 +568,22 @@ def main() -> int:
                 bgr_scaled = cv2.blur(bgr_scaled, (ksize, ksize))
 
             heatmap, cmap_name = apply_palette(bgr_scaled, colormap_idx)
+
+            # Sample clean cursor color before drawing overlays/text
+            probe_temp = None
+            probe_bgr = None
+            if hover_pos is not None:
+                hx, hy = hover_pos
+                if 0 <= hx < out_w and 0 <= hy < out_h:
+                    sx = max(0, min(SENSOR_W - 1, hx // scale))
+                    sy = max(0, min(SENSOR_H - 1, hy // scale))
+                    probe_temp = float(active_temp_frame[sy, sx])
+                    x0 = max(0, hx - 1)
+                    x1 = min(out_w, hx + 2)
+                    y0 = max(0, hy - 1)
+                    y1 = min(out_h, hy + 2)
+                    patch = heatmap[y0:y1, x0:x1].reshape(-1, 3).astype(np.float32)
+                    probe_bgr = tuple(int(round(v)) for v in np.mean(patch, axis=0))
 
             # Center crosshair and temperature
             cx, cy = out_w // 2, out_h // 2
@@ -597,27 +620,20 @@ def main() -> int:
                 draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.9, (0, 220, 255), 1)
 
             # Cursor probe readout and Delta-T (cursor minus anchor A)
-            probe_temp = None
-            probe_bgr = None
             delta_str = "N/A"
-            if hover_pos is not None:
+            if hover_pos is not None and probe_temp is not None:
                 hx, hy = hover_pos
-                if 0 <= hx < out_w and 0 <= hy < out_h:
-                    sx = max(0, min(SENSOR_W - 1, hx // scale))
-                    sy = max(0, min(SENSOR_H - 1, hy // scale))
-                    probe_temp = float(active_temp_frame[sy, sx])
-                    probe_bgr = tuple(int(v) for v in heatmap[hy, hx])
-                    probe_label = f"P: {probe_temp:.2f} C"
-                    if anchor_temp is not None:
-                        dt = probe_temp - anchor_temp
-                        sign = "+" if dt >= 0 else ""
-                        delta_str = f"{sign}{dt:.2f} C"
-                        probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
-                        if anchor_sensor_pt is not None:
-                            ax = anchor_sensor_pt[0] * scale + scale // 2
-                            ay = anchor_sensor_pt[1] * scale + scale // 2
-                            cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
-                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
+                probe_label = f"P: {probe_temp:.2f} C"
+                if anchor_temp is not None:
+                    dt = probe_temp - anchor_temp
+                    sign = "+" if dt >= 0 else ""
+                    delta_str = f"{sign}{dt:.2f} C"
+                    probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
+                    if anchor_sensor_pt is not None:
+                        ax = anchor_sensor_pt[0] * scale + scale // 2
+                        ay = anchor_sensor_pt[1] * scale + scale // 2
+                        cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
+                draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
             if hud:
                 if temp_frames <= 1:
