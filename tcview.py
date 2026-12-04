@@ -2,6 +2,7 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
 Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
+toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
 stabilized min/max markers, cursor temperature readout, single-column HUD,
 and layout-independent US QWERTY hotkey handling.
 """
@@ -47,6 +48,7 @@ PHYSICAL_KEY_GROUPS = {
     "CONTRAST_DOWN": {ord("v"), ord("V"), ord("м"), ord("М")},
     "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н"), ord("ї"), ord("Ї")},
+    "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
     "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
     "HUD": {ord("h"), ord("H"), ord("р"), ord("Р")},
     "SNAPSHOT": {ord("p"), ord("P"), ord("з"), ord("З")},
@@ -62,6 +64,7 @@ KEYBINDINGS_LINES = [
     "D - C : SCALE + / -",
     "F - V : CONTRAST + / -",
     "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
+    "B     : TOGGLE 3X3 BILATERAL FILTER",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE HUD",
     "P     : SNAPSHOT PNG",
@@ -219,6 +222,22 @@ class TemporalImageFilter:
         self.state = None
 
 
+def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) -> np.ndarray:
+    """
+    Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius).
+    Weights combine 3x3 spatial proximity (d=3, sigmaSpace=1.0) and temperature similarity (sigmaColor).
+    """
+    src = temp_frame.astype(np.float32, copy=False)
+    return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
+
+
+def apply_bilateral_3x3_bgr(bgr_frame: np.ndarray, sigma_color: float = 25.0) -> np.ndarray:
+    """
+    Edge-preserving 3x3 bilateral filter on sensor BGR frame (d=3, sigmaSpace=1.0).
+    """
+    return cv2.bilateralFilter(bgr_frame, d=3, sigmaColor=float(sigma_color), sigmaSpace=1.0)
+
+
 def is_raspberrypi() -> bool:
     try:
         with io.open("/sys/firmware/devicetree/base/model", "r") as model_file:
@@ -233,7 +252,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scale", type=int, default=4, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=1, help="Initial blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
+    parser.add_argument("--contrast", type=float, default=1.2, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -241,6 +260,13 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=2,
         help="Temporal denoise averaging frames (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
+    )
+    parser.add_argument("--bilateral", action="store_true", help="Start with 3x3 bilateral filter enabled")
+    parser.add_argument(
+        "--bilateral-temp-sigma",
+        type=float,
+        default=1.5,
+        help="Temperature difference sigma in Celsius for 3x3 bilateral filter (default: 1.5)",
     )
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
@@ -375,6 +401,8 @@ def main() -> int:
     alpha = max(0.1, min(3.0, round(args.contrast, 1)))
     threshold = max(0.0, float(args.threshold))
     temp_frames = nearest_temporal_preset(args.temp_frames)
+    bilateral_enabled = bool(args.bilateral)
+    bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
     hud = not args.no_hud
 
     fullscreen = False
@@ -417,6 +445,8 @@ def main() -> int:
             imdata, thdata = np.array_split(frame, 2)
             raw_temp_frame = parse_raw_temp_frame(thdata)
             active_temp_frame = temp_filter.update(raw_temp_frame)
+            if bilateral_enabled:
+                active_temp_frame = apply_bilateral_3x3_temp(active_temp_frame, sigma_temp=bilateral_temp_sigma)
 
             center_temp, avg_temp, max_state, min_state = extract_metrics(
                 active_temp_frame, max_tracker, min_tracker, threshold
@@ -428,6 +458,8 @@ def main() -> int:
 
             bgr = cv2.cvtColor(imdata, cv2.COLOR_YUV2BGR_YUYV)
             bgr = img_filter.update(bgr)
+            if bilateral_enabled:
+                bgr = apply_bilateral_3x3_bgr(bgr, sigma_color=25.0)
             if abs(alpha - 1.0) > 1e-6:
                 bgr = cv2.convertScaleAbs(bgr, alpha=alpha)
 
@@ -488,6 +520,11 @@ def main() -> int:
                     (f"SCALE: {scale}X", "D - C", (0, 255, 255)),
                     (f"CONTRAST: {alpha:.1f}", "F - V", (0, 255, 255)),
                     (tempnr_label, "T - Y", tempnr_color),
+                    (
+                        f"BILATERAL: {'ON' if bilateral_enabled else 'OFF'}",
+                        "B",
+                        (80, 255, 160) if bilateral_enabled else (0, 255, 255),
+                    ),
                     (f"SNAPSHOT: {last_snap_str}", "P", (0, 255, 255)),
                     (f"RECORDING: {elapsed_str}", "R - O", (40, 40, 255) if recording else (200, 200, 200)),
                     (f"FULLSCREEN: {'ON' if fullscreen else 'OFF'}", "W", (0, 255, 255)),
@@ -540,6 +577,10 @@ def main() -> int:
                 temp_frames = step_temporal_frames(temp_frames, -1)
                 temp_filter.set_frames(temp_frames)
                 img_filter.set_frames(temp_frames)
+            elif action == "BILATERAL":
+                bilateral_enabled = not bilateral_enabled
+                max_tracker.reset()
+                min_tracker.reset()
             elif action == "HUD":
                 hud = not hud
             elif action == "COLORMAP":
