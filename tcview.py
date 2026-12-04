@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
-Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
-toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
-stabilized min/max markers, cursor temperature readout, delta-T measurement between
-a pinned point (left click) and cursor, side colorbar legend with 1 C degree ticks on the left,
-hysteresis + 25-frame debounced scale bounds, crisp single-column HUD,
-and layout-independent US QWERTY hotkey handling.
+
+Strict processing pipeline:
+  1. RAW data     : 16-bit telemetry -> Celsius float32 matrix
+  2. TEMPNR       : Power-of-two motion-aware temporal denoising (1=OFF .. 256 frames)
+  3. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference)
+  4. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
+                    hysteresis + 25-frame debounced scale bounds, anchor A, cursor P, and delta-T
+  5. VISUAL STAGE : Colormap normalization, display scaling, visual-only blur, and crisp HUD overlays
 """
 
 import argparse
@@ -64,17 +66,17 @@ PHYSICAL_KEY_GROUPS = {
 }
 
 KEYBINDINGS_LINES = [
-    "A - Z : BLUR + / -",
+    "A - Z : BLUR + / - (VISUAL ONLY)",
     "S - X : THRESHOLD + / -",
     "D - C : SCALE + / -",
-    "F - V : CONTRAST + / -",
+    "F - V : CONTRAST + / - (VISUAL ONLY)",
     "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     "B     : TOGGLE 3X3 BILATERAL FILTER",
     "K     : TOGGLE COLORBAR",
     "G     : CLEAR POINT A (LMB SET / RMB CLEAR)",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE HUD",
-    "P     : SNAPSHOT PNG",
+    "P     : SNAPSHOT PNG + TEMP MATRIX (.NPY)",
     "R - O : START / STOP RECORD",
     "W     : TOGGLE FULLSCREEN",
     "ESC   : QUIT",
@@ -166,6 +168,14 @@ class ScaleBoundsController:
         self._cand_min = None
         self._cand_min_count = 0
 
+    def reset(self):
+        self.t_min_int = None
+        self.t_max_int = None
+        self._cand_max = None
+        self._cand_max_count = 0
+        self._cand_min = None
+        self._cand_min_count = 0
+
     def update(self, max_state, min_state, frame_max_c: float, frame_min_c: float):
         max_ref = float(max_state[2]) if max_state is not None else float(frame_max_c)
         min_ref = float(min_state[2]) if min_state is not None else float(frame_min_c)
@@ -241,7 +251,7 @@ class TemporalTempFilter:
     def update(self, temp_frame: np.ndarray) -> np.ndarray:
         if self.num_frames <= 1:
             self.state = None
-            return temp_frame
+            return temp_frame.astype(np.float32, copy=False)
 
         cur = temp_frame.astype(np.float32, copy=False)
         if self.state is None or self.state.shape != cur.shape:
@@ -279,8 +289,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=int, default=0, help="V4L2 device index (e.g. 0)")
     parser.add_argument("--scale", type=int, default=5, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
-    parser.add_argument("--blur", type=int, default=0, help="Initial blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.2, help="Initial contrast alpha (0.1..3.0)")
+    parser.add_argument("--blur", type=int, default=0, help="Initial visual-only blur level (0..10)")
+    parser.add_argument("--contrast", type=float, default=1.2, help="Initial visual contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -311,7 +321,10 @@ def print_terminal_help():
     print("================================================\n")
 
 
-def raw_to_celsius(raw_values):
+# ---------------------------------------------------------------------------
+# STAGE 1: RAW DATA DECODING
+# ---------------------------------------------------------------------------
+def raw_to_celsius(raw_values: np.ndarray) -> np.ndarray:
     return (raw_values / 64.0) - 273.15
 
 
@@ -322,29 +335,75 @@ def parse_raw_temp_frame(thdata: np.ndarray) -> np.ndarray:
     return raw_to_celsius(raw_frame.astype(np.float32))
 
 
+# ---------------------------------------------------------------------------
+# STAGE 4: DATA & METROLOGY CALCULATIONS (ON FILTERED TEMPERATURE MATRIX)
+# ---------------------------------------------------------------------------
 def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tracker: ExtremumTracker, threshold: float):
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
-    temp_smooth = cv2.GaussianBlur(temp_frame, (5, 5), 0)
+    # Light 3x3 Gaussian only to suppress isolated 1-pixel hot/cold spikes when locating extrema
+    temp_locate = cv2.GaussianBlur(temp_frame, (3, 3), 0)
 
-    min_idx = int(np.argmin(temp_smooth))
+    min_idx = int(np.argmin(temp_locate))
     min_row, min_col = divmod(min_idx, SENSOR_W)
-    min_raw_c = float(temp_frame[min_row, min_col])
+    min_val_c = float(temp_frame[min_row, min_col])
 
-    max_idx = int(np.argmax(temp_smooth))
+    max_idx = int(np.argmax(temp_locate))
     max_row, max_col = divmod(max_idx, SENSOR_W)
-    max_raw_c = float(temp_frame[max_row, max_col])
+    max_val_c = float(temp_frame[max_row, max_col])
 
-    show_max = max_raw_c > (avg_temp + threshold)
-    show_min = min_raw_c < (avg_temp - threshold)
+    show_max = max_val_c > (avg_temp + threshold)
+    show_min = min_val_c < (avg_temp - threshold)
 
-    max_state = max_tracker.update(max_col, max_row, max_raw_c, show_max)
-    min_state = min_tracker.update(min_col, min_row, min_raw_c, show_min)
+    max_state = max_tracker.update(max_col, max_row, max_val_c, show_max)
+    min_state = min_tracker.update(min_col, min_row, min_val_c, show_min)
 
-    return center_temp, avg_temp, max_state, min_state, max_raw_c, min_raw_c
+    return center_temp, avg_temp, max_state, min_state, max_val_c, min_val_c
 
 
+def compute_point_measurements(
+    temp_frame: np.ndarray,
+    anchor_sensor_pt,
+    hover_pos,
+    scale: int,
+    out_w: int,
+    out_h: int,
+):
+    """Computes anchor A, cursor P, and delta-T strictly from the processed temperature matrix."""
+    anchor_temp = None
+    if anchor_sensor_pt is not None:
+        asx, asy = anchor_sensor_pt
+        anchor_temp = float(temp_frame[asy, asx])
+
+    probe_temp = None
+    delta_temp = None
+    if hover_pos is not None:
+        hx, hy = hover_pos
+        if 0 <= hx < out_w and 0 <= hy < out_h:
+            sx = max(0, min(SENSOR_W - 1, hx // scale))
+            sy = max(0, min(SENSOR_H - 1, hy // scale))
+            probe_temp = float(temp_frame[sy, sx])
+            if anchor_temp is not None:
+                delta_temp = probe_temp - anchor_temp
+
+    return anchor_temp, probe_temp, delta_temp
+
+
+def save_snapshot(outdir: str, temp_matrix: np.ndarray, visual_image: np.ndarray) -> str:
+    """Saves both the processed temperature matrix (.npy) and the rendered PNG snapshot."""
+    os.makedirs(outdir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    npy_path = os.path.join(outdir, f"TC001_{stamp}.npy")
+    png_path = os.path.join(outdir, f"TC001_{stamp}.png")
+    np.save(npy_path, temp_matrix.astype(np.float32))
+    cv2.imwrite(png_path, visual_image)
+    return time.strftime("%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# STAGE 5: VISUALIZATION & BLUR (DISPLAY ONLY)
+# ---------------------------------------------------------------------------
 def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, contrast: float = 1.0) -> np.ndarray:
     """
     Maps temperature matrix linearly onto [0..255] using exact colorbar bounds [t_min_int, t_max_int]
@@ -359,28 +418,39 @@ def temp_to_norm_u8(temp_frame: np.ndarray, t_min_int: int, t_max_int: int, cont
     return np.round(norm * 255.0).astype(np.uint8)
 
 
-def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
-    os.makedirs(outdir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d--%H%M%S")
-    filepath = os.path.join(outdir, f"{stamp}_output.avi")
-    fourcc = cv2.VideoWriter_fourcc(*"XVID")
-    return cv2.VideoWriter(filepath, fourcc, FPS, (width, height))
-
-
-def save_snapshot(outdir: str, image: np.ndarray) -> str:
-    os.makedirs(outdir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    filepath = os.path.join(outdir, f"TC001_{stamp}.png")
-    cv2.imwrite(filepath, image)
-    return time.strftime("%H:%M:%S")
-
-
 def apply_palette(gray_u8: np.ndarray, colormap_idx: int):
     name, cmap_code, invert_rgb = COLORMAPS[colormap_idx % len(COLORMAPS)]
     colored = cv2.applyColorMap(gray_u8, cmap_code)
     if invert_rgb:
         colored = cv2.cvtColor(colored, cv2.COLOR_BGR2RGB)
     return colored, name
+
+
+def render_thermal_visual(
+    temp_frame: np.ndarray,
+    t_min_int: int,
+    t_max_int: int,
+    contrast: float,
+    out_w: int,
+    out_h: int,
+    blur_level: int,
+    colormap_idx: int,
+):
+    """Builds the visual heatmap layer only; never feeds back into temperature calculations."""
+    norm_u8 = temp_to_norm_u8(temp_frame, t_min_int, t_max_int, contrast=contrast)
+    gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
+    if blur_level > 0:
+        ksize = blur_level * 2 + 1
+        gray_scaled = cv2.blur(gray_scaled, (ksize, ksize))
+    return apply_palette(gray_scaled, colormap_idx)
+
+
+def create_video_writer(outdir: str, width: int, height: int) -> cv2.VideoWriter:
+    os.makedirs(outdir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d--%H%M%S")
+    filepath = os.path.join(outdir, f"{stamp}_output.avi")
+    fourcc = cv2.VideoWriter_fourcc(*"XVID")
+    return cv2.VideoWriter(filepath, fourcc, FPS, (width, height))
 
 
 def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_color, thickness: int = 1):
@@ -515,7 +585,6 @@ def main() -> int:
     args = parse_args()
     print_terminal_help()
 
-    is_pi = is_raspberrypi()
     scale = max(1, min(5, args.scale))
     colormap_idx = args.colormap % len(COLORMAPS)
     blur_level = max(0, args.blur)
@@ -563,8 +632,9 @@ def main() -> int:
         return 1
 
     cap.set(cv2.CAP_PROP_CONVERT_RGB, 0.0)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
     try:
@@ -576,31 +646,63 @@ def main() -> int:
 
             mouse_state["scale"] = scale
 
+            # ===============================================================
+            # 1. RAW DATA
+            # ===============================================================
             _, thdata = np.array_split(frame, 2)
             raw_temp_frame = parse_raw_temp_frame(thdata)
-            active_temp_frame = temp_filter.update(raw_temp_frame)
+
+            # ===============================================================
+            # 2. TEMPNR (TEMPORAL DENOISING)
+            # ===============================================================
+            tempnr_frame = temp_filter.update(raw_temp_frame)
+
+            # ===============================================================
+            # 3. BILATERAL (EDGE-PRESERVING SPATIAL + THERMAL FILTER)
+            # ===============================================================
             if bilateral_enabled:
-                active_temp_frame = apply_bilateral_3x3_temp(active_temp_frame, sigma_temp=bilateral_temp_sigma)
+                processed_temp_frame = apply_bilateral_3x3_temp(tempnr_frame, sigma_temp=bilateral_temp_sigma)
+            else:
+                processed_temp_frame = tempnr_frame
+
+            # ===============================================================
+            # 4. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T)
+            # ===============================================================
+            out_w = SENSOR_W * scale
+            out_h = SENSOR_H * scale
 
             center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
-                active_temp_frame, max_tracker, min_tracker, threshold
+                processed_temp_frame, max_tracker, min_tracker, threshold
             )
 
             scale_min_int, scale_max_int = scale_bounds.update(
                 max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
             )
 
-            out_w = SENSOR_W * scale
-            out_h = SENSOR_H * scale
+            anchor_temp, probe_temp, delta_temp = compute_point_measurements(
+                processed_temp_frame,
+                anchor_sensor_pt=anchor_sensor_pt,
+                hover_pos=hover_pos,
+                scale=scale,
+                out_w=out_w,
+                out_h=out_h,
+            )
+
+            # ===============================================================
+            # 5. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
+            # ===============================================================
+            heatmap, cmap_name = render_thermal_visual(
+                processed_temp_frame,
+                t_min_int=scale_min_int,
+                t_max_int=scale_max_int,
+                contrast=alpha,
+                out_w=out_w,
+                out_h=out_h,
+                blur_level=blur_level,
+                colormap_idx=colormap_idx,
+            )
+
             label_font = 0.56 if out_w >= 640 else 0.46
-
-            norm_u8 = temp_to_norm_u8(active_temp_frame, scale_min_int, scale_max_int, contrast=alpha)
-            gray_scaled = cv2.resize(norm_u8, (out_w, out_h), interpolation=cv2.INTER_CUBIC)
-            if blur_level > 0:
-                ksize = blur_level * 2 + 1
-                gray_scaled = cv2.blur(gray_scaled, (ksize, ksize))
-
-            heatmap, cmap_name = apply_palette(gray_scaled, colormap_idx)
 
             # Center crosshair and temperature
             cx, cy = out_w // 2, out_h // 2
@@ -625,37 +727,33 @@ def main() -> int:
                 cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
                 draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
-            # Pinned anchor point A for Delta-T
-            anchor_temp = None
-            if anchor_sensor_pt is not None:
+            # Pinned anchor point A
+            if anchor_sensor_pt is not None and anchor_temp is not None:
                 asx, asy = anchor_sensor_pt
-                anchor_temp = float(active_temp_frame[asy, asx])
                 ax = asx * scale + scale // 2
                 ay = asy * scale + scale // 2
                 cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
                 cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
                 draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.92, (0, 220, 255), 1)
 
-            # Cursor probe readout and Delta-T (cursor minus anchor A)
-            probe_temp = None
+            # Cursor probe P and Delta-T line
             delta_str = "N/A"
-            if hover_pos is not None:
+            if hover_pos is not None and probe_temp is not None:
                 hx, hy = hover_pos
-                if 0 <= hx < out_w and 0 <= hy < out_h:
-                    sx = max(0, min(SENSOR_W - 1, hx // scale))
-                    sy = max(0, min(SENSOR_H - 1, hy // scale))
-                    probe_temp = float(active_temp_frame[sy, sx])
-                    probe_label = f"P: {probe_temp:.2f} C"
-                    if anchor_temp is not None:
-                        dt = probe_temp - anchor_temp
-                        sign = "+" if dt >= 0 else ""
-                        delta_str = f"{sign}{dt:.2f} C"
-                        probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
-                        if anchor_sensor_pt is not None:
-                            ax = anchor_sensor_pt[0] * scale + scale // 2
-                            ay = anchor_sensor_pt[1] * scale + scale // 2
-                            cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
-                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.95, (120, 255, 120), 1)
+                probe_label = f"P: {probe_temp:.2f} C"
+                if delta_temp is not None and anchor_sensor_pt is not None:
+                    sign = "+" if delta_temp >= 0 else ""
+                    delta_str = f"{sign}{delta_temp:.2f} C"
+                    probe_label = f"P: {probe_temp:.2f} C (dT {sign}{delta_temp:.2f})"
+                    ax = anchor_sensor_pt[0] * scale + scale // 2
+                    ay = anchor_sensor_pt[1] * scale + scale // 2
+                    cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
+
+                p_font = label_font * 0.95
+                (tw, th), _ = cv2.getTextSize(probe_label, cv2.FONT_HERSHEY_SIMPLEX, p_font, 1)
+                tx = hx + 14 if (hx + 14 + tw) < out_w else max(4, hx - 14 - tw)
+                ty = hy - 10 if (hy - 10 - th) > 4 else min(out_h - 6, hy + th + 12)
+                draw_outlined_text(heatmap, probe_label, (tx, ty), p_font, (120, 255, 120), 1)
 
             if hud:
                 if temp_frames <= 1:
@@ -708,6 +806,10 @@ def main() -> int:
             else:
                 display_img = heatmap
 
+            if not fullscreen:
+                disp_h, disp_w = display_img.shape[:2]
+                cv2.resizeWindow(WINDOW_NAME, disp_w, disp_h)
+
             cv2.imshow(WINDOW_NAME, display_img)
 
             if recording and video_writer is not None:
@@ -728,13 +830,15 @@ def main() -> int:
                 threshold = round(threshold + 0.5, 1)
                 max_tracker.reset()
                 min_tracker.reset()
+                scale_bounds.reset()
             elif action == "THRESH_DOWN":
                 threshold = max(0.0, round(threshold - 0.5, 1))
                 max_tracker.reset()
                 min_tracker.reset()
-            elif action == "SCALE_UP":
+                scale_bounds.reset()
+            elif action == "SCALE_UP" and not recording:
                 scale = min(5, scale + 1)
-            elif action == "SCALE_DOWN":
+            elif action == "SCALE_DOWN" and not recording:
                 scale = max(1, scale - 1)
             elif action == "CONTRAST_UP":
                 alpha = min(3.0, round(alpha + 0.1, 1))
@@ -750,7 +854,8 @@ def main() -> int:
                 bilateral_enabled = not bilateral_enabled
                 max_tracker.reset()
                 min_tracker.reset()
-            elif action == "COLORBAR":
+                scale_bounds.reset()
+            elif action == "COLORBAR" and not recording:
                 colorbar_enabled = not colorbar_enabled
             elif action == "CLEAR_ANCHOR":
                 anchor_sensor_pt = None
@@ -759,7 +864,7 @@ def main() -> int:
             elif action == "COLORMAP":
                 colormap_idx = (colormap_idx + 1) % len(COLORMAPS)
             elif action == "SNAPSHOT":
-                last_snap_str = save_snapshot(args.outdir, display_img)
+                last_snap_str = save_snapshot(args.outdir, processed_temp_frame, display_img)
             elif action == "REC_START" and not recording:
                 disp_h, disp_w = display_img.shape[:2]
                 video_writer = create_video_writer(args.outdir, disp_w, disp_h)
@@ -773,12 +878,8 @@ def main() -> int:
                     video_writer = None
             elif action == "FULLSCREEN":
                 fullscreen = not fullscreen
-                if fullscreen:
-                    cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
-                else:
-                    cv2.destroyWindow(WINDOW_NAME)
-                    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
-                    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
+                prop_val = cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL
+                cv2.setWindowProperty(WINDOW_NAME, cv2.WND_PROP_FULLSCREEN, prop_val)
 
             if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                 break
