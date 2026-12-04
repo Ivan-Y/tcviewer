@@ -3,7 +3,8 @@
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV).
 Includes power-of-two multi-frame temporal denoising (1=OFF .. 256 frames),
 toggleable 3x3 edge-preserving bilateral filter (spatial + temperature difference),
-stabilized min/max markers, cursor temperature readout, single-column HUD,
+stabilized min/max markers, cursor temperature readout, delta-T measurement between
+a pinned point (left click) and cursor, side colorbar legend, single-column HUD,
 and layout-independent US QWERTY hotkey handling.
 """
 
@@ -49,6 +50,8 @@ PHYSICAL_KEY_GROUPS = {
     "TEMPNR_UP": {ord("t"), ord("T"), ord("е"), ord("Е")},
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н"), ord("ї"), ord("Ї")},
     "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
+    "COLORBAR": {ord("k"), ord("K"), ord("л"), ord("Л")},
+    "CLEAR_ANCHOR": {ord("g"), ord("G"), ord("п"), ord("П")},
     "COLORMAP": {ord("m"), ord("M"), ord("ь"), ord("Ь")},
     "HUD": {ord("h"), ord("H"), ord("р"), ord("Р")},
     "SNAPSHOT": {ord("p"), ord("P"), ord("з"), ord("З")},
@@ -65,6 +68,8 @@ KEYBINDINGS_LINES = [
     "F - V : CONTRAST + / -",
     "T - Y : TEMPNR FRAMES (1=OFF, 2, 4, 8, 16, 32, 64, 128, 256)",
     "B     : TOGGLE 3X3 BILATERAL FILTER",
+    "K     : TOGGLE COLORBAR",
+    "G     : CLEAR POINT A (LMB SET / RMB CLEAR)",
     "M     : NEXT COLORMAP",
     "H     : TOGGLE HUD",
     "P     : SNAPSHOT PNG",
@@ -252,7 +257,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scale", type=int, default=5, help="Display scale multiplier (1..5)")
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=0, help="Initial blur level (0..10)")
-    parser.add_argument("--contrast", type=float, default=1.0, help="Initial contrast alpha (0.1..3.0)")
+    parser.add_argument("--contrast", type=float, default=1.2, help="Initial contrast alpha (0.1..3.0)")
     parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
@@ -268,6 +273,7 @@ def parse_args() -> argparse.Namespace:
         default=1.5,
         help="Temperature difference sigma in Celsius for 3x3 bilateral filter (default: 1.5)",
     )
+    parser.add_argument("--no-colorbar", action="store_true", help="Start with side colorbar hidden")
     parser.add_argument("--no-hud", action="store_true", help="Start with HUD hidden")
     parser.add_argument("--outdir", type=str, default=".", help="Directory for snapshots and recordings")
     return parser.parse_args()
@@ -277,6 +283,8 @@ def print_terminal_help():
     print("\n=== TOPDON TC001 VIEWER - HOTKEYS (US QWERTY) ===")
     for line in KEYBINDINGS_LINES:
         print(f"  {line}")
+    print("  LMB   : SET ANCHOR POINT A FOR DELTA-T")
+    print("  RMB   : CLEAR ANCHOR POINT A")
     print("================================================\n")
 
 
@@ -344,6 +352,57 @@ def draw_outlined_text(img: np.ndarray, text: str, pos, scale_font: float, fg_co
     cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale_font, fg_color, thickness, cv2.LINE_AA)
 
 
+def render_colorbar_panel(height: int, colormap_idx: int, t_min: float, t_max: float, anchor_temp=None, probe_temp=None) -> np.ndarray:
+    """
+    Renders a vertical temperature scale (Colorbar) with min/max labels and
+    optional tick markers for fixed point A and cursor probe P.
+    """
+    panel_w = 88
+    bar_x0 = 10
+    bar_w = 18
+    top_pad = 24
+    bot_pad = 24
+    bar_h = max(40, height - top_pad - bot_pad)
+
+    panel = np.zeros((height, panel_w, 3), dtype=np.uint8)
+    panel[:, :] = (16, 16, 16)
+    cv2.rectangle(panel, (0, 0), (panel_w - 1, height - 1), (65, 65, 65), 1)
+
+    # Vertical gradient from top (255 = hot) to bottom (0 = cold)
+    grad = np.linspace(255, 0, bar_h, dtype=np.uint8).reshape(bar_h, 1)
+    grad_bgr = np.repeat(grad, bar_w, axis=1)
+    bar_colored, _ = apply_palette(grad_bgr, colormap_idx)
+
+    y0 = top_pad
+    y1 = y0 + bar_h
+    panel[y0:y1, bar_x0 : bar_x0 + bar_w] = bar_colored
+    cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), (200, 200, 200), 1)
+
+    span = max(1e-3, float(t_max - t_min))
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    f_scale = 0.40
+
+    def temp_to_y(val: float) -> int:
+        ratio = (float(val) - float(t_min)) / span
+        ratio = max(0.0, min(1.0, ratio))
+        return int(round(y1 - ratio * bar_h))
+
+    cv2.putText(panel, f"{t_max:.1f}C", (bar_x0, y0 - 7), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
+    cv2.putText(panel, f"{t_min:.1f}C", (bar_x0, y1 + 15), font, f_scale, (0, 255, 255), 1, cv2.LINE_AA)
+
+    if anchor_temp is not None:
+        ay = temp_to_y(anchor_temp)
+        cv2.line(panel, (bar_x0 - 3, ay), (bar_x0 + bar_w + 5, ay), (0, 220, 255), 2)
+        cv2.putText(panel, "A", (bar_x0 + bar_w + 7, ay + 4), font, 0.38, (0, 220, 255), 1, cv2.LINE_AA)
+
+    if probe_temp is not None:
+        py = temp_to_y(probe_temp)
+        cv2.line(panel, (bar_x0 - 3, py), (bar_x0 + bar_w + 5, py), (120, 255, 120), 1)
+        cv2.putText(panel, "P", (bar_x0 + bar_w + 7, py + 4), font, 0.38, (120, 255, 120), 1, cv2.LINE_AA)
+
+    return panel
+
+
 def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
     """
     Draws parameters strictly in one column with larger readable font,
@@ -403,6 +462,7 @@ def main() -> int:
     temp_frames = nearest_temporal_preset(args.temp_frames)
     bilateral_enabled = not args.no_bilateral
     bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
+    colorbar_enabled = not args.no_colorbar
     hud = not args.no_hud
 
     fullscreen = False
@@ -411,7 +471,9 @@ def main() -> int:
     record_start = 0.0
     elapsed_str = "00:00:00"
     last_snap_str = "NONE"
+
     hover_pos = None
+    anchor_sensor_pt = None  # (sx, sy) in 256x192 sensor coordinates
 
     max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
     min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4)
@@ -419,9 +481,19 @@ def main() -> int:
     img_filter = TemporalImageFilter(num_frames=temp_frames, alpha_fast=0.85, delta_thresh=18.0)
 
     def on_mouse(event, x, y, flags, param):
-        nonlocal hover_pos
+        nonlocal hover_pos, anchor_sensor_pt
+        cur_scale = param["scale"]
         if event == cv2.EVENT_MOUSEMOVE:
             hover_pos = (x, y)
+        elif event == cv2.EVENT_LBUTTONDOWN:
+            if 0 <= x < SENSOR_W * cur_scale and 0 <= y < SENSOR_H * cur_scale:
+                sx = max(0, min(SENSOR_W - 1, x // cur_scale))
+                sy = max(0, min(SENSOR_H - 1, y // cur_scale))
+                anchor_sensor_pt = (sx, sy)
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            anchor_sensor_pt = None
+
+    mouse_state = {"scale": scale}
 
     cap = cv2.VideoCapture(f"/dev/video{args.device}", cv2.CAP_V4L)
     if not cap.isOpened():
@@ -433,7 +505,7 @@ def main() -> int:
 
     cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_GUI_NORMAL)
     cv2.resizeWindow(WINDOW_NAME, SENSOR_W * scale, SENSOR_H * scale)
-    cv2.setMouseCallback(WINDOW_NAME, on_mouse)
+    cv2.setMouseCallback(WINDOW_NAME, on_mouse, mouse_state)
 
     try:
         while cap.isOpened():
@@ -441,6 +513,8 @@ def main() -> int:
             if not ret or frame is None:
                 time.sleep(0.01)
                 continue
+
+            mouse_state["scale"] = scale
 
             imdata, thdata = np.array_split(frame, 2)
             raw_temp_frame = parse_raw_temp_frame(thdata)
@@ -451,6 +525,9 @@ def main() -> int:
             center_temp, avg_temp, max_state, min_state = extract_metrics(
                 active_temp_frame, max_tracker, min_tracker, threshold
             )
+
+            frame_min_c = float(np.min(active_temp_frame))
+            frame_max_c = float(np.max(active_temp_frame))
 
             out_w = SENSOR_W * scale
             out_h = SENSOR_H * scale
@@ -493,14 +570,37 @@ def main() -> int:
                 cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
                 draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
-            # Cursor probe readout
+            # Pinned anchor point A for Delta-T
+            anchor_temp = None
+            if anchor_sensor_pt is not None:
+                asx, asy = anchor_sensor_pt
+                anchor_temp = float(active_temp_frame[asy, asx])
+                ax = asx * scale + scale // 2
+                ay = asy * scale + scale // 2
+                cv2.circle(heatmap, (ax, ay), 7, (0, 0, 0), 2)
+                cv2.circle(heatmap, (ax, ay), 5, (0, 220, 255), -1)
+                draw_outlined_text(heatmap, f"A: {anchor_temp:.2f} C", (ax + 12, ay + 16), label_font * 0.9, (0, 220, 255), 1)
+
+            # Cursor probe readout and Delta-T (cursor minus anchor A)
+            probe_temp = None
+            delta_str = "N/A"
             if hover_pos is not None:
                 hx, hy = hover_pos
-                sx = max(0, min(SENSOR_W - 1, hx // scale))
-                sy = max(0, min(SENSOR_H - 1, hy // scale))
-                probe_c = float(active_temp_frame[sy, sx])
                 if 0 <= hx < out_w and 0 <= hy < out_h:
-                    draw_outlined_text(heatmap, f"P: {probe_c:.2f} C", (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
+                    sx = max(0, min(SENSOR_W - 1, hx // scale))
+                    sy = max(0, min(SENSOR_H - 1, hy // scale))
+                    probe_temp = float(active_temp_frame[sy, sx])
+                    probe_label = f"P: {probe_temp:.2f} C"
+                    if anchor_temp is not None:
+                        dt = probe_temp - anchor_temp
+                        sign = "+" if dt >= 0 else ""
+                        delta_str = f"{sign}{dt:.2f} C"
+                        probe_label = f"P: {probe_temp:.2f} C (dT {sign}{dt:.2f})"
+                        if anchor_sensor_pt is not None:
+                            ax = anchor_sensor_pt[0] * scale + scale // 2
+                            ay = anchor_sensor_pt[1] * scale + scale // 2
+                            cv2.line(heatmap, (ax, ay), (hx, hy), (0, 220, 255), 1, cv2.LINE_AA)
+                    draw_outlined_text(heatmap, probe_label, (hx + 14, hy - 10), label_font * 0.92, (120, 255, 120), 1)
 
             # Single-column HUD with right-aligned 'X - Y' hotkeys in uppercase
             if hud:
@@ -512,8 +612,11 @@ def main() -> int:
                     tempnr_label = f"TEMPNR: {temp_frames}F ({sec_val:.2f}S)"
                     tempnr_color = (80, 255, 160)
 
+                anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
                 rows = [
                     (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
+                    (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
+                    (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
                     (f"THRESHOLD: {threshold:.1f} C", "S - X", (0, 255, 255)),
                     (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
                     (f"BLUR: {blur_level}", "A - Z", (0, 255, 255)),
@@ -525,6 +628,11 @@ def main() -> int:
                         "B",
                         (80, 255, 160) if bilateral_enabled else (0, 255, 255),
                     ),
+                    (
+                        f"COLORBAR: {'ON' if colorbar_enabled else 'OFF'}",
+                        "K",
+                        (80, 255, 160) if colorbar_enabled else (0, 255, 255),
+                    ),
                     (f"SNAPSHOT: {last_snap_str}", "P", (0, 255, 255)),
                     (f"RECORDING: {elapsed_str}", "R - O", (40, 40, 255) if recording else (200, 200, 200)),
                     (f"FULLSCREEN: {'ON' if fullscreen else 'OFF'}", "W", (0, 255, 255)),
@@ -533,12 +641,25 @@ def main() -> int:
                 ]
                 draw_single_column_hud(heatmap, rows, out_w, out_h)
 
-            cv2.imshow(WINDOW_NAME, heatmap)
+            if colorbar_enabled:
+                bar_panel = render_colorbar_panel(
+                    out_h,
+                    colormap_idx=colormap_idx,
+                    t_min=frame_min_c,
+                    t_max=frame_max_c,
+                    anchor_temp=anchor_temp,
+                    probe_temp=probe_temp,
+                )
+                display_img = np.hstack([heatmap, bar_panel])
+            else:
+                display_img = heatmap
+
+            cv2.imshow(WINDOW_NAME, display_img)
 
             if recording and video_writer is not None:
                 elapsed_sec = max(0.0, time.time() - record_start)
                 elapsed_str = time.strftime("%H:%M:%S", time.gmtime(elapsed_sec))
-                video_writer.write(heatmap)
+                video_writer.write(display_img)
 
             raw_key = cv2.waitKeyEx(1)
             action = match_action(raw_key)
@@ -581,14 +702,19 @@ def main() -> int:
                 bilateral_enabled = not bilateral_enabled
                 max_tracker.reset()
                 min_tracker.reset()
+            elif action == "COLORBAR":
+                colorbar_enabled = not colorbar_enabled
+            elif action == "CLEAR_ANCHOR":
+                anchor_sensor_pt = None
             elif action == "HUD":
                 hud = not hud
             elif action == "COLORMAP":
                 colormap_idx = (colormap_idx + 1) % len(COLORMAPS)
             elif action == "SNAPSHOT":
-                last_snap_str = save_snapshot(args.outdir, heatmap)
+                last_snap_str = save_snapshot(args.outdir, display_img)
             elif action == "REC_START" and not recording:
-                video_writer = create_video_writer(args.outdir, out_w, out_h)
+                disp_h, disp_w = display_img.shape[:2]
+                video_writer = create_video_writer(args.outdir, disp_w, disp_h)
                 recording = True
                 record_start = time.time()
             elif action == "REC_STOP" and recording:
