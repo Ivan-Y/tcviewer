@@ -13,7 +13,7 @@ PNG+NPY+CSV+JSON snapshots (plus _sr2x.npy when MFSR is active), time-paced vide
 1-point user NUC flat-field calibration (K / Shift+K), Wavelet-FFT column/row destriping (;),
 2X Multi-Frame Super-Resolution with sub-pixel ECC registration (Tab),
 Laplacian-regularized Wiener PSF deconvolution ('),
-FLIR-style Guided-Filter DDE + Plateau Histogram Equalization tone mapping (G / , / .),
+FLIR-style Guided-Filter DDE + PHE + Cluster-Adaptive Statistical LUT tone mapping (G / , / .),
 calibration offset (+/-10 C), emissivity & T_refl, Celsius/Kelvin switching,
 gamma + contrast + Gaussian blur (0.0..2.0 step 0.5), isotherm + band width + alarm,
 locked scale range shifting, ROI stats, and optional High/Low gain bridge.
@@ -59,7 +59,7 @@ FPS = 25.0
 KELVIN_OFFSET = 273.15
 TEMPORAL_PRESETS = [1, 2, 3, 4, 8, 16, 32, 64, 128, 256]
 ISOTHERM_MODES = ("off", "above", "band")
-DDE_MODES = ("off", "dde", "dde_phe")
+DDE_MODES = ("off", "dde", "dde_phe", "dde_stat")
 DECONV_LEVELS = (0.0, 0.4, 0.7, 1.0)
 NUC_CAPTURE_FRAMES = 32
 PROFILE_PATH = os.path.expanduser("~/.config/tc001_viewer.json")
@@ -182,7 +182,7 @@ KEYBINDINGS_LINES = [
     "X       : TOGGLE GAIN RANGE (HIGH / LOW, REQUIRES P2Pro_cmd)",
     "K       : 1-PT USER NUC TOGGLE / CAPTURE (SHIFT+K: RECALIBRATE ON CAP)",
     ";       : TOGGLE WAVELET-FFT DESTRIPING (COL/ROW FPN)",
-    "G       : DETAIL MODE (OFF -> DDE -> DDE+PHE, VISUAL ONLY)",
+    "G       : DETAIL MODE (OFF -> DDE -> DDE+PHE -> DDE+STAT, VISUAL ONLY)",
     ", - .   : DDE DETAIL STRENGTH - / + 0.25 (0.50..3.00)",
     "'       : PSF WIENER DECONVOLUTION (OFF / 0.4 / 0.7 / 1.0, VISUAL ONLY)",
     "TAB     : TOGGLE 2X SUPER-RESOLUTION (MFSR SUB-PIXEL STACKING)",
@@ -1372,7 +1372,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-destripe", dest="destripe_enabled", action="store_false", default=None, help="Disable Wavelet-FFT destriping")
     parser.add_argument("--nuc", dest="nuc_enabled", action="store_true", default=None, help="Enable saved 1-point user NUC if present")
     parser.add_argument("--no-nuc", dest="nuc_enabled", action="store_false", default=None, help="Disable 1-point user NUC")
-    parser.add_argument("--dde", dest="dde_mode", type=str, choices=DDE_MODES, default=None, help="Detail enhancement mode: off, dde, or dde_phe")
+    parser.add_argument("--dde", dest="dde_mode", type=str, choices=DDE_MODES, default=None, help="Detail enhancement mode: off, dde, dde_phe, or dde_stat")
     parser.add_argument("--dde-strength", type=float, default=None, help="DDE detail boost strength (0.5..3.0)")
     parser.add_argument("--deconv", dest="deconv_strength", type=float, default=None, help="Wiener PSF deconvolution strength (0.0..1.0)")
     parser.add_argument("--mfsr", dest="mfsr_enabled", action="store_true", default=None, help="Start with 2X multi-frame super-resolution enabled")
@@ -1718,7 +1718,7 @@ def save_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# STAGE 6: VISUALIZATION, DDE/PHE, ISOTHERM, LINE PROFILE, HUD PANEL & COLORBAR
+# STAGE 6: VISUALIZATION, DDE/PHE/STAT, ISOTHERM, LINE PROFILE, HUD & COLORBAR
 # ---------------------------------------------------------------------------
 def apply_contrast_gamma_f32(norm_f32: np.ndarray, contrast: float, gamma: float = 1.0) -> np.ndarray:
     out = norm_f32
@@ -1781,6 +1781,210 @@ def plateau_histogram_equalize_f32(
     return np.clip(eq.astype(np.float32), 0.0, 1.0)
 
 
+class AdaptiveStatToneMapper:
+    """
+    Cluster-adaptive + Log/Power Plateau 1D statistical tone mapper with temporal EMA
+    anti-flicker and NETD noise-slope protection. Operates strictly on the DDE base layer
+    so small details in distant temperature zones receive dedicated palette bandwidth
+    while keeping temperature-to-color mapping strictly monotonic and synced with the colorbar.
+    """
+
+    def __init__(self, n_bins: int = 1024):
+        self.n_bins = max(256, int(n_bins))
+        self._lut = None
+        self._domain = None
+
+    def reset(self):
+        self._lut = None
+        self._domain = None
+
+    def get_lut_for_domain(self, t_min_int: int, t_max_int: int):
+        if self._lut is None or self._domain is None:
+            return None
+        dom = (int(t_min_int), int(t_max_int))
+        if self._domain == dom:
+            return self._lut
+        old_min, old_max = self._domain
+        old_temps = np.linspace(float(old_min), float(old_max), self.n_bins + 1, dtype=np.float32)
+        new_temps = np.linspace(float(t_min_int), float(t_max_int), self.n_bins + 1, dtype=np.float32)
+        return np.interp(new_temps, old_temps, self._lut).astype(np.float32)
+
+    def _compute_lut(self, base: np.ndarray, t_min: float, t_max: float, noise_sigma: float) -> np.ndarray:
+        n_bins = self.n_bins
+        span = max(1.0, float(t_max - t_min))
+        total_px = float(base.size)
+        if total_px <= 0.0:
+            return np.linspace(0.0, 1.0, n_bins + 1, dtype=np.float32)
+
+        scaled = np.clip((base.astype(np.float32, copy=False) - float(t_min)) / span, 0.0, 1.0 - 1e-6)
+        idx = (scaled * float(n_bins)).astype(np.int32)
+        raw_hist = np.bincount(idx.ravel(), minlength=n_bins).astype(np.float64)
+
+        # Noise-proportional 1D KDE smoothing prevents artificial splitting on smooth gradients
+        sigma_bins = max(1.0, min(20.0, (max(0.01, float(noise_sigma)) / span) * float(n_bins)))
+        ksize = int(math.ceil(sigma_bins * 3.0)) * 2 + 1
+        smooth_hist = cv2.GaussianBlur(
+            raw_hist.reshape(1, -1),
+            (ksize, 1),
+            sigmaX=sigma_bins,
+            borderType=cv2.BORDER_REPLICATE,
+        ).ravel()
+
+        # Detect populated temperature clusters while rejecting isolated 1..2 px noise outliers
+        min_bin_density = max(0.25, total_px * 0.000015)
+        pop = (smooth_hist >= min_bin_density).astype(np.uint8)
+        close_w = max(3, int(round(0.01 * n_bins)) | 1)
+        pop_closed = (
+            cv2.morphologyEx(pop.reshape(1, -1), cv2.MORPH_CLOSE, np.ones((1, close_w), dtype=np.uint8)).ravel() > 0
+        )
+
+        padded = np.concatenate(([False], pop_closed, [False]))
+        starts = np.flatnonzero(~padded[:-1] & padded[1:])
+        ends = np.flatnonzero(padded[:-1] & ~padded[1:])
+
+        min_cluster_mass = max(3.0, total_px * 0.00006)
+        clusters = []
+        for s, e in zip(starts, ends):
+            mass = float(np.sum(raw_hist[s:e]))
+            if mass >= min_cluster_mass and e > s:
+                clusters.append((int(s), int(e), mass))
+
+        if not clusters:
+            return np.linspace(0.0, 1.0, n_bins + 1, dtype=np.float32)
+
+        n_clust = len(clusters)
+        n_gaps = max(0, n_clust - 1)
+        total_gap_budget = min(0.15, n_gaps * 0.03)
+        gap_share = (total_gap_budget / float(n_gaps)) if n_gaps > 0 else 0.0
+        cluster_budget = 1.0 - total_gap_budget
+
+        bin_dt = span / float(n_bins)
+        min_full_deg = max(1.0, 18.0 * float(noise_sigma))
+
+        scores = []
+        max_shares = []
+        total_pop_deg = 0.0
+        for s, e, mass in clusters:
+            dt_k = float(e - s) * bin_dt
+            total_pop_deg += dt_k
+            frac_k = mass / total_px
+            pop_term = math.pow(max(frac_k, 1e-5), 0.25)
+            span_term = 0.4 + 0.6 * min(1.0, dt_k / 4.0)
+            scores.append(pop_term * span_term)
+            max_shares.append(min(1.0, dt_k / min_full_deg))
+
+        scores_arr = np.asarray(scores, dtype=np.float64)
+        max_shares_arr = np.asarray(max_shares, dtype=np.float64)
+        score_sum = float(np.sum(scores_arr))
+        if score_sum <= 1e-12:
+            shares = np.full(n_clust, cluster_budget / float(n_clust), dtype=np.float64)
+        else:
+            shares = (scores_arr / score_sum) * cluster_budget
+
+        max_sum = float(np.sum(max_shares_arr))
+        if max_sum >= cluster_budget:
+            for _ in range(n_clust):
+                over = shares > (max_shares_arr + 1e-12)
+                if not np.any(over):
+                    break
+                excess = float(np.sum(shares[over] - max_shares_arr[over]))
+                shares[over] = max_shares_arr[over]
+                under = (~over) & (shares < (max_shares_arr - 1e-12))
+                if not np.any(under):
+                    break
+                under_sum = float(np.sum(shares[under]))
+                if under_sum > 1e-12:
+                    shares[under] += excess * (shares[under] / under_sum)
+                else:
+                    break
+            s_tot = float(np.sum(shares))
+            if s_tot > 1e-12:
+                shares *= cluster_budget / s_tot
+        elif max_sum > 1e-12:
+            shares = (max_shares_arr / max_sum) * cluster_budget
+
+        weights = np.zeros(n_bins, dtype=np.float64)
+        for (s, e, _), share_k in zip(clusters, shares):
+            h_sub = smooth_hist[s:e]
+            w_pow = np.power(np.maximum(h_sub, 0.0), 0.40)
+            nz_mask = h_sub >= (min_bin_density * 0.5)
+            if np.any(nz_mask):
+                w_med = float(np.median(w_pow[nz_mask]))
+                w_cap = max(1e-9, 2.0 * w_med)
+                w_plat = np.minimum(w_pow, w_cap)
+            else:
+                w_plat = np.ones_like(h_sub)
+            sum_plat = float(np.sum(w_plat))
+            if sum_plat > 1e-12:
+                w_norm = 0.85 * (w_plat / sum_plat) + 0.15 / float(e - s)
+            else:
+                w_norm = np.full(e - s, 1.0 / float(e - s), dtype=np.float64)
+            weights[s:e] = float(share_k) * w_norm
+
+        for k in range(n_gaps):
+            gs = clusters[k][1]
+            ge = clusters[k + 1][0]
+            if ge > gs:
+                weights[gs:ge] = gap_share / float(ge - gs)
+
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12:
+            return np.linspace(0.0, 1.0, n_bins + 1, dtype=np.float32)
+        weights /= w_sum
+
+        raw_cdf = np.concatenate(([0.0], np.cumsum(weights)))
+        raw_cdf[-1] = 1.0
+
+        # Prevent NETD noise amplification when entire scene spans < min_full_deg (e.g. uniform wall)
+        if total_pop_deg < min_full_deg:
+            used_range = max(0.08, total_pop_deg / min_full_deg)
+            offset_0 = 0.5 * (1.0 - used_range)
+            cdf = offset_0 + used_range * raw_cdf
+            s_first = clusters[0][0]
+            e_last = clusters[-1][1]
+            if s_first > 0:
+                cdf[: s_first + 1] = np.linspace(0.0, offset_0, s_first + 1, dtype=np.float64)
+            if e_last < n_bins:
+                cdf[e_last:] = np.linspace(offset_0 + used_range, 1.0, n_bins - e_last + 1, dtype=np.float64)
+        else:
+            cdf = raw_cdf
+
+        return np.clip(cdf, 0.0, 1.0).astype(np.float32)
+
+    def map_base(
+        self,
+        base: np.ndarray,
+        t_min_int: int,
+        t_max_int: int,
+        noise_sigma: float = 0.04,
+        update_temporal: bool = True,
+    ) -> np.ndarray:
+        t_min = float(t_min_int)
+        t_max = float(t_max_int)
+        span = max(1.0, t_max - t_min)
+        dom = (int(t_min_int), int(t_max_int))
+
+        if (not update_temporal) and self._lut is not None:
+            lut = self.get_lut_for_domain(t_min_int, t_max_int)
+        else:
+            lut_cur = self._compute_lut(base, t_min=t_min, t_max=t_max, noise_sigma=noise_sigma)
+            if self._lut is not None and self._domain is not None and update_temporal:
+                prev_lut = self.get_lut_for_domain(t_min_int, t_max_int)
+                max_diff = float(np.max(np.abs(lut_cur - prev_lut)))
+                beta = 0.35 if max_diff > 0.15 else 0.15
+                lut = np.clip((1.0 - beta) * prev_lut + beta * lut_cur, 0.0, 1.0).astype(np.float32)
+            else:
+                lut = lut_cur
+            self._lut = lut
+            self._domain = dom
+
+        pos = np.clip((base.astype(np.float32, copy=False) - t_min) / span, 0.0, 1.0) * float(self.n_bins)
+        i0 = np.clip(np.floor(pos).astype(np.int32), 0, self.n_bins - 1)
+        frac = pos - i0
+        mapped = lut[i0] * (1.0 - frac) + lut[i0 + 1] * frac
+        return np.clip(mapped, 0.0, 1.0).astype(np.float32)
+
+
 def apply_dde_and_tone_map(
     visual_temp: np.ndarray,
     t_min_int: int,
@@ -1791,10 +1995,12 @@ def apply_dde_and_tone_map(
     dde_strength: float,
     noise_sigma: float,
     hr_factor: float = 1.0,
+    stat_mapper: AdaptiveStatToneMapper = None,
+    update_stat_lut: bool = True,
 ) -> np.ndarray:
     """
     Visual-only FLIR DDE (Guided-Filter Base/Detail split with noise-adaptive soft coring)
-    plus optional Plateau Histogram Equalization (PHE) on the base layer.
+    plus optional Plateau Histogram Equalization (PHE) or Cluster-Adaptive Statistical LUT.
     """
     if dde_mode == "off":
         return temp_to_norm_f32(visual_temp, t_min_int, t_max_int, contrast=contrast, gamma=gamma)
@@ -1813,7 +2019,15 @@ def apply_dde_and_tone_map(
     detail_clean = detail * (d2 / (d2 + thresh * thresh + 1e-12))
 
     base_lin = np.clip((base - float(t_min_int)) / span, 0.0, 1.0)
-    if dde_mode == "dde_phe":
+    if dde_mode == "dde_stat" and stat_mapper is not None:
+        base_norm = stat_mapper.map_base(
+            base,
+            t_min_int=t_min_int,
+            t_max_int=t_max_int,
+            noise_sigma=noise_sigma,
+            update_temporal=update_stat_lut,
+        )
+    elif dde_mode == "dde_phe":
         base_phe = plateau_histogram_equalize_f32(base_lin, plateau_ratio=0.02, bins=256)
         base_norm = 0.65 * base_phe + 0.35 * base_lin
     else:
@@ -1848,6 +2062,8 @@ def render_thermal_visual(
     noise_sigma: float = 0.04,
     hr_factor: float = 1.0,
     deconv_active: bool = False,
+    stat_mapper: AdaptiveStatToneMapper = None,
+    update_stat_lut: bool = True,
 ):
     cur_h = visual_temp.shape[0]
     norm_f32 = apply_dde_and_tone_map(
@@ -1860,6 +2076,8 @@ def render_thermal_visual(
         dde_strength=dde_strength,
         noise_sigma=noise_sigma,
         hr_factor=hr_factor,
+        stat_mapper=stat_mapper,
+        update_stat_lut=update_stat_lut,
     )
 
     interp = cv2.INTER_LANCZOS4 if (dde_mode != "off" or deconv_active or hr_factor > 1.1) else cv2.INTER_CUBIC
@@ -2281,6 +2499,8 @@ def render_colorbar_panel(
     iso_temp: float = None,
     iso_band: float = 1.0,
     phe_active: bool = False,
+    stat_active: bool = False,
+    stat_lut: np.ndarray = None,
     lut_cache: ColorbarLutCache = None,
 ) -> np.ndarray:
     bar_x0 = COLORBAR_BAR_X0
@@ -2295,7 +2515,14 @@ def render_colorbar_panel(
     panel[:, :] = (16, 16, 18)
     cv2.rectangle(panel, (0, 0), (panel_w - 1, int(height) - 1), (60, 60, 66), 1)
 
-    if lut_cache is not None:
+    if stat_lut is not None and len(stat_lut) >= 2:
+        lin_pos = np.linspace(1.0, 0.0, bar_h, dtype=np.float32)
+        xp = np.linspace(0.0, 1.0, len(stat_lut), dtype=np.float32)
+        grad = np.interp(lin_pos, xp, stat_lut).astype(np.float32).reshape(bar_h, 1)
+        grad = apply_contrast_gamma_f32(grad, contrast, gamma)
+        grad_u8 = np.round(grad * 255.0).astype(np.uint8)
+        bar_colored, _ = apply_palette(np.repeat(grad_u8, bar_w, axis=1), colormap_idx)
+    elif lut_cache is not None:
         bar_colored = lut_cache.get_strip(bar_h, bar_w, colormap_idx, contrast, gamma)
     else:
         grad = np.linspace(1.0, 0.0, bar_h, dtype=np.float32).reshape(bar_h, 1)
@@ -2333,6 +2560,8 @@ def render_colorbar_panel(
 
     if locked:
         cv2.putText(panel, "LOCK", (bar_x0 - 6, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 180, 255), 1, cv2.LINE_AA)
+    elif stat_active:
+        cv2.putText(panel, "STAT", (bar_x0 - 6, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (120, 255, 190), 1, cv2.LINE_AA)
     elif phe_active:
         cv2.putText(panel, "PHE", (bar_x0 - 3, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (80, 255, 160), 1, cv2.LINE_AA)
 
@@ -2930,6 +3159,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.user_nuc = UserNucCalibrator(nuc_path=nuc_path, enabled=bool(cfg["nuc_enabled"]))
         self.super_res = SuperResAccumulator()
         self.wiener_deconv = WienerDeconvCache()
+        self.stat_mapper = AdaptiveStatToneMapper()
 
         self.max_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
         self.min_tracker = ExtremumTracker(window_size=args.track_window, hysteresis=0.4, jump_thresh=20.0)
@@ -3524,6 +3754,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.cal_offset = new_cal
             self.temp_filter.shift_state(actual_delta)
             self.super_res.reset()
+            self.stat_mapper.reset()
             if self.iso_temp is not None:
                 self.iso_temp = round(self.iso_temp + actual_delta, 1)
             self.max_tracker.reset()
@@ -3668,6 +3899,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.emissivity = min(1.00, round(self.emissivity + 0.01, 2))
             self.temp_filter.reset()
             self.super_res.reset()
+            self.stat_mapper.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
@@ -3680,6 +3912,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.emissivity = max(0.10, round(self.emissivity - 0.01, 2))
             self.temp_filter.reset()
             self.super_res.reset()
+            self.stat_mapper.reset()
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
@@ -3693,6 +3926,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             if self.emissivity < 0.999:
                 self.temp_filter.reset()
                 self.super_res.reset()
+                self.stat_mapper.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3706,6 +3940,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             if self.emissivity < 0.999:
                 self.temp_filter.reset()
                 self.super_res.reset()
+                self.stat_mapper.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3728,6 +3963,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     self.scale_bounds.adjust_locked(widen_c=-1)
                 else:
                     self.scale_bounds.adjust_locked(shift_c=-1)
+                if self._is_cached_display_mode():
+                    self.stat_mapper.reset()
             else:
                 self._set_alert("PRESS (L) TO LOCK SCALE FIRST", 2.0)
         elif action == "LOCK_RIGHT":
@@ -3736,6 +3973,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                     self.scale_bounds.adjust_locked(widen_c=+1)
                 else:
                     self.scale_bounds.adjust_locked(shift_c=+1)
+                if self._is_cached_display_mode():
+                    self.stat_mapper.reset()
             else:
                 self._set_alert("PRESS (L) TO LOCK SCALE FIRST", 2.0)
         elif action == "TOGGLE_UNITS":
@@ -3746,6 +3985,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             if ok:
                 self.temp_filter.reset()
                 self.super_res.reset()
+                self.stat_mapper.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3763,6 +4003,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 self.user_nuc.enabled = not self.user_nuc.enabled
                 self.temp_filter.reset()
                 self.super_res.reset()
+                self.stat_mapper.reset()
                 self.max_tracker.reset()
                 self.min_tracker.reset()
                 self.scale_bounds.reset()
@@ -3776,6 +4017,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.destripe_enabled = not self.destripe_enabled
             self.temp_filter.reset()
             self.super_res.reset()
+            self.stat_mapper.reset()
             self._set_alert(f"DESTRIPE (W-FFT): {'ON' if self.destripe_enabled else 'OFF'}", 2.0)
             if self._is_cached_display_mode():
                 self._recompute_cached_processed_temp()
@@ -3783,7 +4025,13 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         elif action == "DDE_MODE":
             next_idx = (DDE_MODES.index(self.dde_mode) + 1) % len(DDE_MODES)
             self.dde_mode = DDE_MODES[next_idx]
-            lbl = {"off": "OFF", "dde": "DDE", "dde_phe": "DDE + PHE"}[self.dde_mode]
+            self.stat_mapper.reset()
+            lbl = {
+                "off": "OFF",
+                "dde": "DDE",
+                "dde_phe": "DDE + PHE",
+                "dde_stat": "DDE + AUTO STAT",
+            }[self.dde_mode]
             self._set_alert(f"DETAIL MODE: {lbl}", 2.0)
         elif action == "DDE_UP":
             self.dde_strength = min(3.0, round((self.dde_strength + 0.25) * 4.0) / 4.0)
@@ -3967,8 +4215,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             dde_val, dde_col = "OFF", (165, 165, 175)
         elif self.dde_mode == "dde":
             dde_val, dde_col = f"DDE ({self.dde_strength:.2f})", (80, 255, 160)
-        else:
+        elif self.dde_mode == "dde_phe":
             dde_val, dde_col = f"DDE+PHE ({self.dde_strength:.2f})", (0, 230, 255)
+        else:
+            dde_val, dde_col = f"DDE+STAT ({self.dde_strength:.2f})", (120, 255, 190)
 
         deconv_val = "OFF" if self.deconv_strength <= 1e-4 else f"ON ({self.deconv_strength:.1f})"
         deconv_col = (165, 165, 175) if self.deconv_strength <= 1e-4 else (80, 255, 160)
@@ -4211,6 +4461,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             noise_sigma=eff_noise,
             hr_factor=hr_factor,
             deconv_active=(self.deconv_strength > 1e-4),
+            stat_mapper=self.stat_mapper,
+            update_stat_lut=update_trackers,
+        )
+
+        active_stat_lut = (
+            self.stat_mapper.get_lut_for_domain(scale_min_int, scale_max_int)
+            if self.dde_mode == "dde_stat"
+            else None
         )
 
         heatmap, iso_pct = apply_isotherm_overlay(
@@ -4360,6 +4618,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 iso_temp=self.iso_temp,
                 iso_band=self.iso_band,
                 phe_active=(self.dde_mode == "dde_phe"),
+                stat_active=(self.dde_mode == "dde_stat"),
+                stat_lut=active_stat_lut,
                 lut_cache=self.colorbar_cache,
             )
             main_parts.append(bar_panel)
@@ -4446,6 +4706,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 if done:
                     self.temp_filter.reset()
                     self.super_res.reset()
+                    self.stat_mapper.reset()
                     self.max_tracker.reset()
                     self.min_tracker.reset()
                     self.scale_bounds.reset()
