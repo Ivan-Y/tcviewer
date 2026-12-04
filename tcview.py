@@ -2,18 +2,20 @@
 """
 Refactored thermal viewer for Topdon TC001 (256x192 thermal + 256x192 telemetry in 256x384 YUYV)
 with a native PyQt5 dark-theme window, non-blocking QThread camera capture,
-auto-reconnect, radiometric emissivity correction, ROI measurements, scale lock,
-and aspect-preserving fullscreen scaling.
+auto-reconnect, radiometric emissivity correction, automatic marker thresholding,
+isotherm overlay, ROI measurements, scale lock, and aspect-preserving fullscreen scaling.
 
 Strict processing pipeline:
   1. RAW data     : 16-bit little-endian telemetry -> apparent Celsius float32 matrix
   2. EMISSIVITY   : Radiometric correction for emissivity (0.10..1.00) & reflected temp
   3. TEMPNR       : Smooth motion-aware temporal denoising (1=OFF .. 256 frames)
   4. BILATERAL    : Toggleable 3x3 edge-preserving bilateral filter (spatial + thermal delta)
-  5. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, stabilized min/max markers,
-                    debounced/lockable scale bounds, anchor A, cursor P, delta-T, and ROI stats
+  5. DATA STAGE   : Temperature matrix snapshot (.npy), center/avg metrics, auto-thresholded
+                    min/max markers (toggleable), debounced/lockable scale bounds, anchor A,
+                    cursor P, delta-T, and ROI stats
   6. VISUAL STAGE : Float32 normalization + contrast + cubic upscale + scale-consistent blur,
-                    synchronized colorbar LUT, dark status bar, HUD, and fullscreen Qt scaling
+                    isotherm fill & contour overlay, synchronized colorbar LUT, dark status bar,
+                    HUD, and fullscreen Qt scaling
 """
 
 import argparse
@@ -48,6 +50,7 @@ RAW_FRAME_H = SENSOR_H * 2
 RAW_FRAME_BYTES = SENSOR_W * RAW_FRAME_H * 2
 FPS = 25.0
 TEMPORAL_PRESETS = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+ISOTHERM_MODES = ("off", "above", "band")
 WINDOW_NAME = "Thermal"
 HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
 
@@ -55,8 +58,7 @@ HAS_BGR888 = hasattr(QtGui.QImage, "Format_BGR888")
 PHYSICAL_KEY_GROUPS = {
     "BLUR_UP": {ord("a"), ord("A"), ord("ф"), ord("Ф")},
     "BLUR_DOWN": {ord("z"), ord("Z"), ord("я"), ord("Я")},
-    "THRESH_UP": {ord("s"), ord("S"), ord("ы"), ord("Ы"), ord("і"), ord("І")},
-    "THRESH_DOWN": {ord("x"), ord("X"), ord("ч"), ord("Ч")},
+    "TOGGLE_MARKERS": {ord("s"), ord("S"), ord("ы"), ord("Ы"), ord("і"), ord("І")},
     "SCALE_UP": {ord("d"), ord("D"), ord("в"), ord("В")},
     "SCALE_DOWN": {ord("c"), ord("C"), ord("с"), ord("С")},
     "CONTRAST_UP": {ord("f"), ord("F"), ord("а"), ord("А")},
@@ -65,6 +67,9 @@ PHYSICAL_KEY_GROUPS = {
     "TEMPNR_DOWN": {ord("y"), ord("Y"), ord("н"), ord("Н")},
     "EMISS_UP": {ord("e"), ord("E"), ord("у"), ord("У")},
     "EMISS_DOWN": {ord("q"), ord("Q"), ord("й"), ord("Й")},
+    "ISO_MODE": {ord("i"), ord("I"), ord("ш"), ord("Ш")},
+    "ISO_UP": {ord("j"), ord("J"), ord("о"), ord("О"), ord("="), ord("+")},
+    "ISO_DOWN": {ord("n"), ord("N"), ord("т"), ord("Т"), ord("-"), ord("_")},
     "BILATERAL": {ord("b"), ord("B"), ord("и"), ord("И")},
     "COLORBAR": {ord("k"), ord("K"), ord("л"), ord("Л")},
     "SCALE_LOCK": {ord("l"), ord("L"), ord("д"), ord("Д")},
@@ -81,11 +86,13 @@ PHYSICAL_KEY_GROUPS = {
 
 KEYBINDINGS_LINES = [
     "A - Z : BLUR + / - (VISUAL ONLY)",
-    "S - X : THRESHOLD + / -",
+    "S     : TOGGLE MIN / MAX MARKERS (AUTO THRESHOLD)",
     "D - C : SCALE + / - (INTEGER 1X..5X)",
     "F - V : CONTRAST + / - (VISUAL ONLY)",
     "T - Y : TEMPNR FRAMES (1=OFF, 2..256)",
     "E - Q : EMISSIVITY + / - (0.10..1.00)",
+    "I     : ISOTHERM MODE (OFF -> ABOVE -> BAND)",
+    "J - N : ISOTHERM TEMP + / - 0.5 C (ALSO + / -)",
     "B     : TOGGLE 3X3 BILATERAL FILTER",
     "K     : TOGGLE COLORBAR",
     "L     : LOCK / UNLOCK SCALE BOUNDS",
@@ -215,20 +222,16 @@ class CameraWorker(QtCore.QThread):
     def run(self):
         cap = None
         fail_count = 0
-        was_connected = False
 
         try:
             while not self.isInterruptionRequested():
                 if cap is None:
                     cap = self._open_capture()
                     if cap is None:
-                        if was_connected:
-                            was_connected = False
                         self.status_changed.emit(False, f"CAMERA OFFLINE ({self.device_source})")
                         self.msleep(600)
                         continue
                     fail_count = 0
-                    was_connected = True
                     self.status_changed.emit(True, "CAMERA ONLINE")
 
                 ret, frame = cap.read()
@@ -239,7 +242,6 @@ class CameraWorker(QtCore.QThread):
                     if fail_count >= 5:
                         cap.release()
                         cap = None
-                        was_connected = False
                         self.status_changed.emit(False, f"CAMERA LOST ({self.device_source}), RECONNECTING...")
                         self.msleep(500)
                     else:
@@ -463,9 +465,7 @@ class TemporalTempFilter:
 
 
 def apply_bilateral_3x3_temp(temp_frame: np.ndarray, sigma_temp: float = 1.5) -> np.ndarray:
-    """
-    Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius).
-    """
+    """Edge-preserving 3x3 bilateral filter on temperature matrix (float32, in Celsius)."""
     src = temp_frame.astype(np.float32, copy=False)
     return cv2.bilateralFilter(src, d=3, sigmaColor=float(sigma_temp), sigmaSpace=1.0)
 
@@ -477,7 +477,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--colormap", type=int, default=0, help="Initial colormap index (0..10)")
     parser.add_argument("--blur", type=int, default=0, help="Initial visual-only blur level (0..10)")
     parser.add_argument("--contrast", type=float, default=1.0, help="Initial visual contrast alpha (0.1..3.0)")
-    parser.add_argument("--threshold", type=float, default=2.0, help="Min/max label threshold above/below avg (C)")
+    parser.add_argument("--no-markers", action="store_true", help="Start with floating min/max markers hidden")
     parser.add_argument("--track-window", type=int, default=8, help="Frames window for min/max marker stabilization")
     parser.add_argument(
         "--temp-frames",
@@ -487,6 +487,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--emissivity", type=float, default=1.0, help="Target surface emissivity (0.10..1.00)")
     parser.add_argument("--t-refl", type=float, default=25.0, help="Reflected ambient temperature in Celsius")
+    parser.add_argument(
+        "--iso-mode",
+        type=str,
+        default="off",
+        choices=ISOTHERM_MODES,
+        help="Initial isotherm mode: off, above, or band",
+    )
+    parser.add_argument("--iso-temp", type=float, default=None, help="Initial isotherm temperature in Celsius")
+    parser.add_argument("--iso-band", type=float, default=1.0, help="Half-width in Celsius for band isotherm (+/- C)")
     parser.add_argument("--no-bilateral", action="store_true", help="Start with 3x3 bilateral filter disabled")
     parser.add_argument(
         "--bilateral-temp-sigma",
@@ -545,7 +554,26 @@ def apply_emissivity_correction(apparent_c: np.ndarray, emissivity: float, t_ref
 # ---------------------------------------------------------------------------
 # STAGE 5: DATA & METROLOGY CALCULATIONS (ON FILTERED TEMPERATURE MATRIX)
 # ---------------------------------------------------------------------------
-def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tracker: ExtremumTracker, threshold: float):
+def compute_auto_threshold(temp_frame: np.ndarray, max_val_c: float, min_val_c: float) -> float:
+    """
+    Computes an automatic extrema significance threshold directly from the frame:
+    - Estimates high-frequency spatial noise sigma via median horizontal neighbor delta
+      (immune to large hot/cold regions or bimodal scenes)
+    - Scales gently with frame dynamic range so minor ripples don't trigger on extreme scenes
+    """
+    diffs = np.abs(temp_frame[:, 1::2] - temp_frame[:, :-1:2])
+    noise_sigma = float(np.median(diffs)) / 0.9539
+    span = max(0.0, float(max_val_c) - float(min_val_c))
+    thr = max(0.8, 4.0 * noise_sigma, min(4.0, 0.08 * span))
+    return min(6.0, float(thr))
+
+
+def extract_metrics(
+    temp_frame: np.ndarray,
+    max_tracker: ExtremumTracker,
+    min_tracker: ExtremumTracker,
+    smoothed_auto_thr: float = None,
+):
     center_temp = round(float(temp_frame[SENSOR_H // 2, SENSOR_W // 2]), 2)
     avg_temp = round(float(np.mean(temp_frame)), 2)
 
@@ -559,10 +587,16 @@ def extract_metrics(temp_frame: np.ndarray, max_tracker: ExtremumTracker, min_tr
     max_row, max_col = divmod(max_idx, SENSOR_W)
     max_val_c = float(temp_frame[max_row, max_col])
 
-    max_state = max_tracker.update(max_col, max_row, max_val_c, avg_temp, threshold, mode="max")
-    min_state = min_tracker.update(min_col, min_row, min_val_c, avg_temp, threshold, mode="min")
+    raw_thr = compute_auto_threshold(temp_frame, max_val_c, min_val_c)
+    if smoothed_auto_thr is None:
+        auto_thr = raw_thr
+    else:
+        auto_thr = 0.85 * float(smoothed_auto_thr) + 0.15 * raw_thr
 
-    return center_temp, avg_temp, max_state, min_state, max_val_c, min_val_c
+    max_state = max_tracker.update(max_col, max_row, max_val_c, avg_temp, auto_thr, mode="max")
+    min_state = min_tracker.update(min_col, min_row, min_val_c, avg_temp, auto_thr, mode="min")
+
+    return center_temp, avg_temp, max_state, min_state, max_val_c, min_val_c, auto_thr
 
 
 def compute_point_measurements(
@@ -639,7 +673,7 @@ def save_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# STAGE 6: VISUALIZATION & BLUR (DISPLAY ONLY, FLOAT32 -> COLORMAP)
+# STAGE 6: VISUALIZATION, ISOTHERM & BLUR
 # ---------------------------------------------------------------------------
 def apply_contrast_f32(norm_f32: np.ndarray, contrast: float) -> np.ndarray:
     if abs(contrast - 1.0) <= 1e-6:
@@ -695,6 +729,52 @@ def render_thermal_visual(
     return apply_palette(gray_u8, colormap_idx)
 
 
+def apply_isotherm_overlay(
+    heatmap: np.ndarray,
+    temp_frame: np.ndarray,
+    iso_mode: str,
+    iso_temp: float,
+    iso_band: float,
+    scale: int,
+):
+    """
+    Highlights pixels matching the isotherm condition with translucent fill + crisp edge contour.
+    Returns (heatmap, coverage_percent).
+    """
+    if iso_mode == "off" or iso_temp is None:
+        return heatmap, 0.0
+
+    out_h, out_w = heatmap.shape[:2]
+    if int(scale) == 1:
+        temp_vis = temp_frame
+    else:
+        temp_vis = cv2.resize(temp_frame, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+    if iso_mode == "above":
+        mask = temp_vis >= float(iso_temp)
+        sensor_mask = temp_frame >= float(iso_temp)
+    else:
+        lo = float(iso_temp) - float(iso_band)
+        hi = float(iso_temp) + float(iso_band)
+        mask = (temp_vis >= lo) & (temp_vis <= hi)
+        sensor_mask = (temp_frame >= lo) & (temp_frame <= hi)
+
+    coverage_pct = 100.0 * float(np.count_nonzero(sensor_mask)) / float(sensor_mask.size)
+    if not np.any(mask):
+        return heatmap, coverage_pct
+
+    mask_u8 = mask.astype(np.uint8)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    eroded = cv2.erode(mask_u8, kernel, iterations=1)
+    edge = (mask_u8 > 0) & (eroded == 0)
+
+    fill_color = np.array([70.0, 235.0, 90.0], dtype=np.float32)  # Vivid lime-green (BGR)
+    masked_px = heatmap[mask].astype(np.float32)
+    heatmap[mask] = np.clip(masked_px * 0.58 + fill_color * 0.42, 0, 255).astype(np.uint8)
+    heatmap[edge] = (150, 255, 170)
+    return heatmap, coverage_pct
+
+
 def create_video_writer(outdir: str, width: int, height: int):
     try:
         os.makedirs(outdir, exist_ok=True)
@@ -727,12 +807,16 @@ def render_status_bar(
     cursor_temp,
     point_a_temp,
     delta_temp,
+    iso_mode: str = "off",
+    iso_temp: float = None,
+    iso_band: float = 1.0,
+    iso_pct: float = 0.0,
     roi_stats=None,
     alert_text: str = None,
 ) -> np.ndarray:
     """
     Renders a dark bottom status strip showing MIN, MAX, CENTER, CURSOR,
-    POINT A, DELTA, ROI average (or system alert if present).
+    POINT A, DELTA, active Isotherm and ROI stats.
     """
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.44 if width >= 640 else 0.35
@@ -757,6 +841,12 @@ def render_status_bar(
         (pt_a_str, (0, 220, 255)),
         (dlt_str, (180, 255, 180) if delta_temp is not None else (170, 170, 170)),
     ]
+    if iso_mode != "off" and iso_temp is not None:
+        if iso_mode == "above":
+            iso_str = f"ISO>={iso_temp:.1f}C({iso_pct:.1f}%)"
+        else:
+            iso_str = f"ISO:{iso_temp:.1f}+-{iso_band:.1f}C({iso_pct:.1f}%)"
+        items.append((iso_str, (120, 255, 140)))
     if roi_stats is not None:
         r_min, r_avg, r_max = roi_stats
         items.append((f"ROI:{r_min:.1f}/{r_avg:.1f}/{r_max:.1f}C", (255, 210, 120)))
@@ -809,10 +899,13 @@ def render_colorbar_panel(
     locked: bool = False,
     anchor_temp=None,
     probe_temp=None,
+    iso_mode: str = "off",
+    iso_temp: float = None,
+    iso_band: float = 1.0,
     lut_cache: ColorbarLutCache = None,
 ) -> np.ndarray:
     """
-    Renders a vertical temperature scale synchronized with contrast and colormap settings.
+    Renders a vertical temperature scale synchronized with contrast, colormap, and isotherm.
     """
     left_label_w = 44
     bar_x0 = left_label_w + 8
@@ -839,20 +932,36 @@ def render_colorbar_panel(
     y0 = top_pad
     y1 = y0 + bar_h
     panel[y0:y1, bar_x0 : bar_x0 + bar_w] = bar_colored
+
+    span = max(1, t_max_int - t_min_int)
+
+    def temp_to_y(val: float) -> int:
+        ratio = (float(val) - float(t_min_int)) / float(span)
+        ratio = max(0.0, min(1.0, ratio))
+        return int(round(y1 - ratio * bar_h))
+
+    if iso_mode != "off" and iso_temp is not None:
+        if iso_mode == "above":
+            iy_top = y0
+            iy_bot = temp_to_y(iso_temp)
+        else:
+            iy_top = temp_to_y(iso_temp + iso_band)
+            iy_bot = temp_to_y(iso_temp - iso_band)
+        iy_top = max(y0, min(y1, iy_top))
+        iy_bot = max(y0, min(y1, iy_bot))
+        if iy_bot >= iy_top:
+            panel[iy_top : iy_bot + 1, bar_x0 + bar_w - 4 : bar_x0 + bar_w] = (70, 240, 90)
+        iy_center = temp_to_y(iso_temp)
+        cv2.line(panel, (bar_x0 - 2, iy_center), (bar_x0 + bar_w + 3, iy_center), (130, 255, 150), 2)
+
     border_col = (0, 180, 255) if locked else (200, 200, 200)
     cv2.rectangle(panel, (bar_x0, y0), (bar_x0 + bar_w, y1), border_col, 1)
 
     if locked:
         cv2.putText(panel, "LOCK", (bar_x0 - 6, 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (0, 180, 255), 1, cv2.LINE_AA)
 
-    span = max(1, t_max_int - t_min_int)
     font = cv2.FONT_HERSHEY_SIMPLEX
     f_scale = 0.42
-
-    def temp_to_y(val: float) -> int:
-        ratio = (float(val) - float(t_min_int)) / float(span)
-        ratio = max(0.0, min(1.0, ratio))
-        return int(round(y1 - ratio * bar_h))
 
     min_px_gap = 14
     last_drawn_y = None
@@ -899,9 +1008,9 @@ def draw_single_column_hud(heatmap: np.ndarray, rows, out_w: int, out_h: int):
         min_line_h = 17
         pad_x, pad_y, gap_w = 8, 6, 14
     else:
-        font_scale = 0.31
-        min_line_h = 11
-        pad_x, pad_y, gap_w = 5, 4, 8
+        font_scale = 0.30
+        min_line_h = 10
+        pad_x, pad_y, gap_w = 5, 3, 8
 
     thickness = 1
 
@@ -1092,10 +1201,14 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.colormap_idx = int(args.colormap) % len(COLORMAPS)
         self.blur_level = max(0, min(10, int(args.blur)))
         self.alpha = max(0.1, min(3.0, round(float(args.contrast), 1)))
-        self.threshold = max(0.0, float(args.threshold))
+        self.markers_enabled = not args.no_markers
+        self.auto_threshold = None
         self.temp_frames = nearest_temporal_preset(args.temp_frames)
         self.emissivity = max(0.10, min(1.00, round(float(args.emissivity), 2)))
         self.t_refl = float(args.t_refl)
+        self.iso_mode = args.iso_mode if args.iso_mode in ISOTHERM_MODES else "off"
+        self.iso_temp = round(float(args.iso_temp), 1) if args.iso_temp is not None else None
+        self.iso_band = max(0.2, round(float(args.iso_band), 1))
         self.bilateral_enabled = not args.no_bilateral
         self.bilateral_temp_sigma = max(0.1, float(args.bilateral_temp_sigma))
         self.colorbar_enabled = not args.no_colorbar
@@ -1158,6 +1271,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             return self.alert_msg
         self.alert_msg = None
         return None
+
+    def _ensure_iso_temp_initialized(self):
+        if self.iso_temp is not None:
+            return
+        if self.last_processed_temp is not None:
+            base = float(np.mean(self.last_processed_temp)) + 2.0
+            self.iso_temp = round(base * 2.0) / 2.0
+        else:
+            self.iso_temp = 30.0
 
     def on_camera_status(self, online: bool, message: str):
         self.camera_online = online
@@ -1302,16 +1424,8 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.blur_level = min(10, self.blur_level + 1)
         elif action == "BLUR_DOWN":
             self.blur_level = max(0, self.blur_level - 1)
-        elif action == "THRESH_UP":
-            self.threshold = round(self.threshold + 0.5, 1)
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
-        elif action == "THRESH_DOWN":
-            self.threshold = max(0.0, round(self.threshold - 0.5, 1))
-            self.max_tracker.reset()
-            self.min_tracker.reset()
-            self.scale_bounds.reset()
+        elif action == "TOGGLE_MARKERS":
+            self.markers_enabled = not self.markers_enabled
         elif action == "SCALE_UP" and not self.recording:
             self._set_scale(self.scale + 1)
         elif action == "SCALE_DOWN" and not self.recording:
@@ -1336,6 +1450,17 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             self.max_tracker.reset()
             self.min_tracker.reset()
             self.scale_bounds.reset()
+        elif action == "ISO_MODE":
+            next_idx = (ISOTHERM_MODES.index(self.iso_mode) + 1) % len(ISOTHERM_MODES)
+            self.iso_mode = ISOTHERM_MODES[next_idx]
+            if self.iso_mode != "off":
+                self._ensure_iso_temp_initialized()
+        elif action == "ISO_UP":
+            self._ensure_iso_temp_initialized()
+            self.iso_temp = min(600.0, round(self.iso_temp + 0.5, 1))
+        elif action == "ISO_DOWN":
+            self._ensure_iso_temp_initialized()
+            self.iso_temp = max(-40.0, round(self.iso_temp - 0.5, 1))
         elif action == "BILATERAL":
             self.bilateral_enabled = not self.bilateral_enabled
             self.max_tracker.reset()
@@ -1417,14 +1542,21 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         self.last_processed_temp = processed_temp_frame
 
         # ===============================================================
-        # 5. DATA & METROLOGY (MARKERS, CURSOR, SCALE BOUNDS, DELTA-T, ROI)
+        # 5. DATA & METROLOGY (AUTO THRESHOLD, MARKERS, CURSOR, SCALE, ROI)
         # ===============================================================
         out_w = SENSOR_W * self.scale
         out_h = SENSOR_H * self.scale
 
-        center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c = extract_metrics(
-            processed_temp_frame, self.max_tracker, self.min_tracker, self.threshold
+        center_temp, avg_temp, max_state, min_state, frame_max_c, frame_min_c, auto_thr = extract_metrics(
+            processed_temp_frame,
+            self.max_tracker,
+            self.min_tracker,
+            smoothed_auto_thr=self.auto_threshold,
         )
+        self.auto_threshold = auto_thr
+
+        if self.iso_mode != "off" and self.iso_temp is None:
+            self.iso_temp = round((avg_temp + 2.0) * 2.0) / 2.0
 
         scale_min_int, scale_max_int = self.scale_bounds.update(
             max_state, min_state, frame_max_c=frame_max_c, frame_min_c=frame_min_c
@@ -1442,7 +1574,7 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
         roi_stats = compute_roi_measurements(processed_temp_frame, self.roi_sensor_rect)
 
         # ===============================================================
-        # 6. VISUALIZATION & BLUR (DISPLAY PRESENTATION ONLY)
+        # 6. VISUALIZATION, ISOTHERM & BLUR (DISPLAY PRESENTATION ONLY)
         # ===============================================================
         heatmap, cmap_name = render_thermal_visual(
             processed_temp_frame,
@@ -1452,6 +1584,15 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             scale=self.scale,
             blur_level=self.blur_level,
             colormap_idx=self.colormap_idx,
+        )
+
+        heatmap, iso_pct = apply_isotherm_overlay(
+            heatmap,
+            processed_temp_frame,
+            iso_mode=self.iso_mode,
+            iso_temp=self.iso_temp,
+            iso_band=self.iso_band,
+            scale=self.scale,
         )
 
         if self.args.clean_snap:
@@ -1469,20 +1610,21 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
 
         half_px = self.scale // 2
 
-        # Stabilized floating max / min markers (centered on sensor pixel)
-        if max_state is not None:
-            scol, srow, smax_c = max_state
-            mx, my = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
-            cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
-            cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
-            draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
+        # Stabilized floating max / min markers (when toggled ON and above auto-threshold)
+        if self.markers_enabled:
+            if max_state is not None:
+                scol, srow, smax_c = max_state
+                mx, my = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
+                cv2.circle(heatmap, (mx, my), 6, (0, 0, 0), 2)
+                cv2.circle(heatmap, (mx, my), 6, (0, 0, 255), -1)
+                draw_outlined_text(heatmap, f"{smax_c:.1f} C", (mx + 12, my + 6), label_font, (0, 255, 255), 1)
 
-        if min_state is not None:
-            scol, srow, smin_c = min_state
-            lx, ly = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
-            cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
-            cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
-            draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
+            if min_state is not None:
+                scol, srow, smin_c = min_state
+                lx, ly = int(scol) * self.scale + half_px, int(srow) * self.scale + half_px
+                cv2.circle(heatmap, (lx, ly), 6, (0, 0, 0), 2)
+                cv2.circle(heatmap, (lx, ly), 6, (255, 0, 0), -1)
+                draw_outlined_text(heatmap, f"{smin_c:.1f} C", (lx + 12, ly + 6), label_font, (0, 255, 255), 1)
 
         # ROI rectangle overlay (live drag or committed)
         active_roi = self.roi_sensor_rect
@@ -1546,13 +1688,31 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 tempnr_label = f"TEMPNR: {self.temp_frames}F ({sec_val:.2f}S)"
                 tempnr_color = (80, 255, 160)
 
+            if self.markers_enabled:
+                markers_lbl = f"MARKERS: ON (AUTO {auto_thr:.1f}C)"
+                markers_col = (80, 255, 160)
+            else:
+                markers_lbl = "MARKERS: OFF"
+                markers_col = (180, 180, 180)
+
+            if self.iso_mode == "off":
+                iso_lbl = "ISOTHERM: OFF"
+                iso_col = (0, 255, 255)
+            elif self.iso_mode == "above":
+                iso_lbl = f"ISO: >={self.iso_temp:.1f}C ({iso_pct:.1f}%)"
+                iso_col = (120, 255, 140)
+            else:
+                iso_lbl = f"ISO: {self.iso_temp:.1f}+-{self.iso_band:.1f}C ({iso_pct:.1f}%)"
+                iso_col = (120, 255, 140)
+
             anchor_hud = f"{anchor_temp:.2f} C" if anchor_temp is not None else "NONE"
             rows = [
                 (f"AVG TEMP: {avg_temp:.2f} C", "", (0, 255, 255)),
                 (f"ANCHOR A: {anchor_hud}", "G", (0, 220, 255) if anchor_temp is not None else (0, 255, 255)),
                 (f"DELTA T: {delta_str}", "", (120, 255, 120) if delta_str != "N/A" else (0, 255, 255)),
                 (f"EMISSIVITY: {self.emissivity:.2f}", "E - Q", (80, 255, 160) if self.emissivity < 0.999 else (0, 255, 255)),
-                (f"THRESHOLD: {self.threshold:.1f} C", "S - X", (0, 255, 255)),
+                (markers_lbl, "S", markers_col),
+                (iso_lbl, "I / J-N", iso_col),
                 (f"COLORMAP: {cmap_name.upper()}", "M", (0, 255, 255)),
                 (f"BLUR: {self.blur_level}", "A - Z", (0, 255, 255)),
                 (f"SCALE: {self.scale}X", "D - C", (0, 255, 255)),
@@ -1594,14 +1754,25 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
                 locked=self.scale_bounds.locked,
                 anchor_temp=anchor_temp,
                 probe_temp=probe_temp,
+                iso_mode=self.iso_mode,
+                iso_temp=self.iso_temp,
+                iso_band=self.iso_band,
                 lut_cache=self.colorbar_cache,
             )
             main_scene = np.hstack([heatmap, bar_panel])
         else:
             main_scene = heatmap
 
-        disp_min = float(min_state[2]) if min_state is not None else float(frame_min_c)
-        disp_max = float(max_state[2]) if max_state is not None else float(frame_max_c)
+        if self.markers_enabled and min_state is not None:
+            disp_min = float(min_state[2])
+        else:
+            disp_min = float(frame_min_c)
+
+        if self.markers_enabled and max_state is not None:
+            disp_max = float(max_state[2])
+        else:
+            disp_max = float(frame_max_c)
+
         status_bar = render_status_bar(
             width=main_scene.shape[1],
             min_temp=disp_min,
@@ -1610,6 +1781,10 @@ class ThermalMainWindow(QtWidgets.QMainWindow):
             cursor_temp=probe_temp,
             point_a_temp=anchor_temp,
             delta_temp=delta_temp,
+            iso_mode=self.iso_mode,
+            iso_temp=self.iso_temp,
+            iso_band=self.iso_band,
+            iso_pct=iso_pct,
             roi_stats=roi_stats,
             alert_text=self._active_alert(),
         )
